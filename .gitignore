@@ -1,40 +1,15 @@
+# Публичная версия .gitignore для GitHub-зеркала (подменяется job'ом
+# mirror-to-github в .gitlab-ci.yml). Внутренние dev-пути сюда не попадают.
+
 /target
 /models
-NOTE.md
-/.claude-memory/
 
-# Локальные env-переменные для сборочного pipeline (HTTP_PROXY и т.п.).
-# Шаблон лежит в .env.example. См. начало scripts/build-deb.sh — он source'ит
-# .env.local при наличии, чтобы локальная сборка подхватывала прокси/токены/
-# другие персональные настройки без правки коммитимых файлов.
+# Локальные env-переменные для сборочного pipeline.
 .env.local
 
 # Авто-качаемые pre-built нативные библиотеки.
-# libonnxruntime-noavx.so коммитим (self-build, 25 МБ),
-# остальные тащит scripts/prepare-bundled-libs.sh при сборке .deb.
 /assets/libs/libonnxruntime-avx2.so
 /assets/libs/libvosk.so
 
-# Windows ORT DLL — качается CI-job'ом build-windows-test (Microsoft win-x64),
-# в git не коммитим (бинарь ~10 МБ). Лежит рядом с tauri.windows.conf.json
-# resources. Локально для dev-сборки положить руками сюда же.
+# Windows ORT DLL (качается CI-джобой при сборке).
 /crates/arcanaglyph-app/libs/onnxruntime.dll
-
-.gemini/
-
-# arcanacodex (auto-managed): кэши игнорим, но plugins/ трекаем (dev-инструменты
-# команды; в публичный GitHub-mirror не уходят — вырезаются job'ом mirror-to-github)
-.arcanacodex/*
-!.arcanacodex/plugins/
-
-# .claude/ игнорится глобально (~/.config/git/ignore). В этом репо трекаем ТОЛЬКО
-# наши слэш-команды; локальные настройки (settings*.json) остаются скрытыми.
-# В публичный GitHub-mirror не уходят — вырезаются job'ом mirror-to-github.
-!.claude/
-.claude/*
-!.claude/commands/
-
-# AGENTS.md игнорится глобально (~/.config/git/ignore), но в этом репо он нужен
-# команде: агентские правила проекта. В публичный GitHub-mirror не уходит —
-# вырезается job'ом mirror-to-github.
-!AGENTS.md
