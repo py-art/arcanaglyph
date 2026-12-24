@@ -116,16 +116,32 @@ mirror-to-github:
       git config user.email "ci@arcanaglyph.dev"
       git config user.name "GitLab CI"
       cp README.public.md README.md
+      cp .gitignore.public .gitignore
       sed -i '/^## \[Unreleased\]/d' CHANGELOG.md
-      for f in CLAUDE.md README.public.md NOTE.md Roadmap.md .gitlab-ci.yml .markdownlint.yaml .taplo.toml rustfmt.toml Makefile .env.example INBOX.md .arcanacodex.toml; do
+      for f in CLAUDE.md AGENTS.md README.public.md WORKFLOW_AND_RELEASE.md NOTE.md Roadmap.md .gitlab-ci.yml .markdownlint.yaml .taplo.toml rustfmt.toml Makefile .env.example INBOX.md .arcanacodex.toml; do
         [ -f "$f" ] && git rm -f "$f"
       done
-      [ -d scripts ] && git rm -rf scripts/
+      # scripts/: публичному GitHub-release нужны сборочные скрипты
+      # (build-deb.sh, prepare-bundled-libs.sh, ci-prepare-appimage-tools.sh),
+      # поэтому вырезаем только dev-часть.
+      git rm -r -f --ignore-unmatch scripts/run-dev.sh scripts/legacy
       [ -d dev-notes ] && git rm -rf dev-notes/
       [ -d .arcanacodex ] && git rm -rf .arcanacodex/
       [ -d docs/refactoring ] && git rm -rf docs/refactoring/
       [ -d .claude ] && git rm -rf .claude/
+      [ -d .opencode ] && git rm -rf .opencode/
+      rm -f .gitignore.public
       git add -A
+      # Страховка от утечки dev-файлов: в публичном дереве разрешены ТОЛЬКО
+      # продуктовые пути. Добавляя новый продуктовый файл, допиши его сюда
+      # ОСОЗНАННО; dev-файл сюда не попадёт и уронит пайплайн до push.
+      allowed='^(crates/|frontend/|extension/|assets/|migrations/|scripts/|\.github/|install\.sh$|install\.ps1$|uninstall\.sh$|README\.md$|CHANGELOG\.md$|Cargo\.toml$|Cargo\.lock$|\.gitignore$)'
+      leaked=$(git ls-files | grep -Ev "$allowed" || true)
+      if [ -n "$leaked" ]; then
+        echo "ERROR: dev-only files would be published to GitHub:"
+        echo "$leaked"
+        exit 1
+      fi
       git status
       git commit -m "ci: prepare public release" --allow-empty
       git push github HEAD:refs/heads/main --force

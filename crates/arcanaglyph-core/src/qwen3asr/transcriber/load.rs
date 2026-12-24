@@ -5,14 +5,17 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-#[cfg(feature = "cuda")]
-use ort::execution_providers::CUDAExecutionProvider;
-use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 
 use crate::error::ArcanaError;
+use crate::transcriber::ort_session;
 
 use super::{HIDDEN_SIZE, Qwen3AsrTranscriber, VOCAB_SIZE};
+
+/// Размер одного f32-элемента матрицы эмбеддингов в байтах.
+const BYTES_PER_F32: usize = std::mem::size_of::<f32>();
+/// Байт в мегабайте — для лога размера эмбеддингов.
+const BYTES_PER_MB: usize = 1_000_000;
 
 /// Проверяет наличие всех обязательных ONNX-файлов в `onnx_dir` и `tokenizer.json`
 /// в `model_dir`. Возвращает путь к токенизатору. Вынесено из `new`.
@@ -40,34 +43,13 @@ fn check_required_files(onnx_dir: &Path, model_dir: &Path) -> Result<std::path::
     Ok(tokenizer_path)
 }
 
-/// Загружает одну ONNX-сессию `name` из `onnx_dir` с оптимизацией Level3 и
-/// `n_threads` intra-потоками (при feature `cuda` — с CUDA execution provider).
-/// Вынесено из `new`, чтобы убрать замыкание с cfg-веткой из конструктора.
-fn load_onnx_session(onnx_dir: &Path, name: &str, n_threads: usize) -> Result<Session, ArcanaError> {
-    #[allow(unused_mut)]
-    let mut builder = Session::builder().map_err(|e| ArcanaError::ModelLoad(format!("Session builder: {}", e)))?;
-    #[cfg(feature = "cuda")]
-    {
-        builder = builder
-            .with_execution_providers([CUDAExecutionProvider::default().build()])
-            .map_err(|e| ArcanaError::ModelLoad(format!("CUDA EP: {}", e)))?;
-    }
-    builder
-        .with_optimization_level(GraphOptimizationLevel::Level3)
-        .map_err(|e| ArcanaError::ModelLoad(format!("Opt level: {}", e)))?
-        .with_intra_threads(n_threads)
-        .map_err(|e| ArcanaError::ModelLoad(format!("Threads: {}", e)))?
-        .commit_from_file(onnx_dir.join(name))
-        .map_err(|e| ArcanaError::ModelLoad(format!("Загрузка {}: {}", name, e)))
-}
-
 /// Загружает матрицу эмбеддингов [VOCAB_SIZE, HIDDEN_SIZE] f32 из `embed_tokens.bin`,
 /// проверяя ожидаемый размер байт. Вынесено из `new`.
 fn load_embeddings(onnx_dir: &Path) -> Result<Vec<f32>, ArcanaError> {
     let embed_path = onnx_dir.join("embed_tokens.bin");
     let embed_bytes =
         std::fs::read(&embed_path).map_err(|e| ArcanaError::ModelLoad(format!("embed_tokens.bin: {}", e)))?;
-    let expected_size = VOCAB_SIZE * HIDDEN_SIZE * 4;
+    let expected_size = VOCAB_SIZE * HIDDEN_SIZE * BYTES_PER_F32;
     if embed_bytes.len() != expected_size {
         return Err(ArcanaError::ModelLoad(format!(
             "embed_tokens.bin: ожидается {} байт, получено {}",
@@ -77,7 +59,7 @@ fn load_embeddings(onnx_dir: &Path) -> Result<Vec<f32>, ArcanaError> {
     }
     // Безопасно конвертируем байты в f32
     Ok(embed_bytes
-        .chunks_exact(4)
+        .chunks_exact(BYTES_PER_F32)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect())
 }
@@ -96,25 +78,31 @@ impl Qwen3AsrTranscriber {
 
         tracing::info!("Загрузка Qwen3-ASR из: {:?}", model_dir);
 
-        let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let n_threads = ort_session::default_threads();
 
-        let encoder_conv = load_onnx_session(&onnx_dir, "encoder_conv.onnx", n_threads)?;
-        let encoder_transformer = load_onnx_session(&onnx_dir, "encoder_transformer.onnx", n_threads)?;
-        let decoder_init = load_onnx_session(&onnx_dir, "decoder_init.int8.onnx", n_threads)?;
-        let decoder_step = load_onnx_session(&onnx_dir, "decoder_step.int8.onnx", n_threads)?;
+        // Qwen3-ASR всегда использует Level3 (full optimization).
+        let opt_level = GraphOptimizationLevel::Level3;
+        let encoder_conv = ort_session::build_session(&onnx_dir.join("encoder_conv.onnx"), opt_level, n_threads)?;
+        let encoder_transformer =
+            ort_session::build_session(&onnx_dir.join("encoder_transformer.onnx"), opt_level, n_threads)?;
+        let decoder_init = ort_session::build_session(&onnx_dir.join("decoder_init.int8.onnx"), opt_level, n_threads)?;
+        let decoder_step = ort_session::build_session(&onnx_dir.join("decoder_step.int8.onnx"), opt_level, n_threads)?;
 
         // Загрузка эмбеддингов [151936, 1024] float32 вынесена в load_embeddings.
         let embed_tokens = load_embeddings(&onnx_dir)?;
 
         // Токенизатор
-        let tokenizer = tokenizers::Tokenizer::from_file(&tokenizer_path)
+        let tokenizer = tokenizers::from_file(&tokenizer_path)
             .map_err(|e| ArcanaError::ModelLoad(format!("tokenizer.json: {}", e)))?;
 
         // Кэшируем IDs частых слов
         let encode_word = |word: &str| -> Vec<i64> {
             tokenizer
-                .encode(word, false)
-                .map(|enc| enc.get_ids().iter().map(|&id| id as i64).collect())
+                .encode(word, &tokenizers::EncodeOptions::no_specials())
+                .wait()
+                .ok()
+                .and_then(|mut encodings| encodings.pop())
+                .map(|enc| enc.ids().iter().map(|&id| id as i64).collect())
                 .unwrap_or_default()
         };
 
@@ -125,7 +113,7 @@ impl Qwen3AsrTranscriber {
         tracing::info!(
             "Qwen3-ASR загружена: {} потоков, embed {}MB",
             n_threads,
-            embed_tokens.len() * 4 / 1_000_000,
+            embed_tokens.len() * BYTES_PER_F32 / BYTES_PER_MB,
         );
 
         Ok(Self {

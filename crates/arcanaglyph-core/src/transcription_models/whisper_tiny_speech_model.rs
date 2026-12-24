@@ -11,6 +11,8 @@
 
 use super::SpeechModelInfo;
 
+/// Метаданные Whisper Tiny для реестра моделей: id, имя, URL ggml-файла
+/// и порог минимального размера.
 pub static MODEL: SpeechModelInfo = SpeechModelInfo {
     id: "whisper-tiny",
     display_name: "Whisper Tiny",

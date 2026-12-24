@@ -7,18 +7,22 @@
 // `transcriber_type`). Полная типизация — отдельной задачей.
 
 import { invoke } from '../../shared/lib/tauri';
+import type { ModelIdentity } from './types';
 
-export interface ModelDescriptor {
-  id: string;
-  display_name: string;
+/**
+ * Дескриптор модели из реестра backend'а: описание, размер, флаги
+ * `available`/`installed`, путь на диске и данные для скачивания.
+ * `download_url` здесь обязателен, хотя в `ModelIdentity` он необязательный.
+ */
+export interface ModelDescriptor extends ModelIdentity {
   description: string;
   size: string;
   available?: boolean;
   installed?: boolean;
   path?: string;
+  /** Обязателен у дескриптора: сужает необязательное поле `ModelIdentity`. */
   download_url: string;
   default_filename: string;
-  transcriber_type: string;
 }
 
 /** Все модели из реестра + их статус (installed / available). */

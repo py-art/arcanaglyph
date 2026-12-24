@@ -11,6 +11,8 @@
 
 use super::SpeechModelInfo;
 
+/// Метаданные Qwen3-ASR 0.6B для реестра моделей: id, имя, URL tokenizer'а,
+/// extra-файлы (ONNX-части encoder/decoder) и порог размера главного файла.
 pub static MODEL: SpeechModelInfo = SpeechModelInfo {
     id: "qwen3-asr-0.6b",
     display_name: "Qwen3-ASR 0.6B",

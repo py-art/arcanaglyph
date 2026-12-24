@@ -45,6 +45,19 @@ pub struct HistoryDB {
 const TRANSCRIPTIONS_BY_RECORDING_SQL: &str = "SELECT id, recording_id, text, model_name, transcriber_type, created_at
      FROM transcriptions WHERE recording_id = ?1 ORDER BY created_at DESC";
 
+/// Ошибка БД при маппинге строки rusqlite (единый текст для всех мест).
+fn err_row_mapping(e: rusqlite::Error) -> ArcanaError {
+    ArcanaError::Database(format!("Ошибка маппинга: {}", e))
+}
+
+/// Ошибка БД при сборе строк rusqlite (единый текст для всех мест).
+fn err_row_collect(e: rusqlite::Error) -> ArcanaError {
+    ArcanaError::Database(format!("Ошибка сбора: {}", e))
+}
+
+/// Секунд в часе (для `cleanup_old_recordings`).
+const SECS_PER_HOUR: i64 = 3600;
+
 /// Маппинг строки таблицы `recordings` → `Recording`. Чистый, разделяемый.
 fn map_recording_row(row: &rusqlite::Row) -> rusqlite::Result<Recording> {
     Ok(Recording {
@@ -145,9 +158,9 @@ impl HistoryDB {
             .map_err(|e| ArcanaError::Database(format!("Ошибка запроса настроек: {}", e)))?;
         let result = stmt
             .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
-            .map_err(|e| ArcanaError::Database(format!("Ошибка маппинга: {}", e)))?
+            .map_err(err_row_mapping)?
             .collect::<Result<std::collections::HashMap<_, _>, _>>()
-            .map_err(|e| ArcanaError::Database(format!("Ошибка сбора: {}", e)))?;
+            .map_err(err_row_collect)?;
         Ok(result)
     }
 
@@ -207,9 +220,9 @@ impl HistoryDB {
 
         let recordings: Vec<Recording> = stmt
             .query_map(rusqlite::params![since_timestamp, limit, offset], map_recording_row)
-            .map_err(|e| ArcanaError::Database(format!("Ошибка маппинга: {}", e)))?
+            .map_err(err_row_mapping)?
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| ArcanaError::Database(format!("Ошибка сбора: {}", e)))?;
+            .map_err(err_row_collect)?;
 
         // Для каждой записи — загрузить транскрибации
         let mut entries = Vec::with_capacity(recordings.len());
@@ -244,9 +257,9 @@ impl HistoryDB {
 
         let result = stmt
             .query_map(rusqlite::params![recording_id], map_transcription_row)
-            .map_err(|e| ArcanaError::Database(format!("Ошибка маппинга: {}", e)))?
+            .map_err(err_row_mapping)?
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| ArcanaError::Database(format!("Ошибка сбора: {}", e)))?;
+            .map_err(err_row_collect)?;
 
         Ok(result)
     }
@@ -268,9 +281,13 @@ impl HistoryDB {
         conn.execute("DELETE FROM recordings WHERE id = ?1", rusqlite::params![id])
             .map_err(|e| ArcanaError::Database(format!("Ошибка удаления: {}", e)))?;
 
-        // Удаляем аудиофайл если существует
-        if let Some(path) = audio_path {
-            let _ = std::fs::remove_file(&path);
+        // Удаляем аудиофайл если существует. Ошибку логируем: запись из БД уже
+        // удалена, и осиротевший файл иначе молча остался бы в кэше.
+        if let Some(path) = audio_path
+            && let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("Не удалось удалить аудиофайл {}: {}", path, e);
         }
 
         Ok(())
@@ -282,10 +299,23 @@ impl HistoryDB {
         conn.execute_batch("DELETE FROM transcriptions; DELETE FROM recordings;")
             .map_err(|e| ArcanaError::Database(format!("Ошибка очистки: {}", e)))?;
 
-        // Чистим директорию кэша
+        // Чистим директорию кэша. Ошибки логируем: иначе молчание скрывало бы
+        // и неудалённые файлы, и отсутствие каталога для следующих записей.
         if self.audio_cache_dir.exists() {
-            let _ = std::fs::remove_dir_all(&self.audio_cache_dir);
-            let _ = std::fs::create_dir_all(&self.audio_cache_dir);
+            if let Err(e) = std::fs::remove_dir_all(&self.audio_cache_dir) {
+                tracing::warn!(
+                    "Не удалось очистить кэш аудио {}: {}",
+                    self.audio_cache_dir.display(),
+                    e
+                );
+            }
+            if let Err(e) = std::fs::create_dir_all(&self.audio_cache_dir) {
+                tracing::warn!(
+                    "Не удалось пересоздать кэш аудио {}: {}",
+                    self.audio_cache_dir.display(),
+                    e
+                );
+            }
         }
 
         tracing::info!("История очищена");
@@ -297,7 +327,7 @@ impl HistoryDB {
         if hours == 0 {
             return Ok(0);
         }
-        let cutoff = chrono::Utc::now().timestamp() - (hours as i64 * 3600);
+        let cutoff = chrono::Utc::now().timestamp() - (hours as i64 * SECS_PER_HOUR);
         let conn = self.lock_conn()?;
 
         // Собираем пути аудио для удаления файлов
@@ -312,9 +342,14 @@ impl HistoryDB {
 
         let count = rows.len() as u64;
 
-        // Удаляем аудиофайлы
+        // Удаляем аудиофайлы. Ошибку логируем (не пробрасываем): записи из БД
+        // удаляются ниже, а оставшийся файл можно убрать вручную.
         for (_, path) in &rows {
-            let _ = std::fs::remove_file(path);
+            if let Err(e) = std::fs::remove_file(path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!("Не удалось удалить аудиофайл {}: {}", path, e);
+            }
         }
 
         // Удаляем записи из БД (каскадно удалит транскрибации)
@@ -390,29 +425,39 @@ impl HistoryDB {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Общая тестовая фикстура временной БД истории (`core` и `app`).
+/// Компилируется только в тестах core или при явной фиче `test-fixtures`.
+#[cfg(any(test, feature = "test-fixtures"))]
+#[doc(hidden)]
+pub mod test_fixtures {
+    use super::HistoryDB;
+    use std::path::PathBuf;
 
     /// Создаёт временную БД истории в уникальной поддиректории temp.
     /// Имя должно быть уникальным per-test (тесты идут параллельно).
-    fn temp_db(name: &str) -> (HistoryDB, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("arcanaglyph_test_history_{name}"));
+    /// Возвращает БД и каталог: его удаляет вызывающий тест по завершении.
+    pub fn temp_history_db(name: &str) -> (HistoryDB, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("arcanaglyph_test_history_{}_{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let db = HistoryDB::new(&dir.join("history.db"), dir.join("audio")).expect("создание БД истории");
         (db, dir)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_fixtures::temp_history_db;
 
     #[test]
     fn test_audio_cache_path_returns_configured_dir() {
         // audio_cache_path() отдаёт директорию, переданную в HistoryDB::new.
-        let (db, dir) = temp_db("audio_cache_path");
+        let (db, dir) = temp_history_db("audio_cache_path");
         assert_eq!(db.audio_cache_path(), dir.join("audio"));
     }
 
     #[test]
     fn test_recording_and_transcription_roundtrip() {
-        let (db, dir) = temp_db("roundtrip");
+        let (db, dir) = temp_history_db("roundtrip");
         let rec_id = db.add_recording("/tmp/a.raw", 5).unwrap();
         db.add_transcription(rec_id, "привет мир", "gigaam-v3", "gigaam")
             .unwrap();
@@ -434,7 +479,7 @@ mod tests {
 
     #[test]
     fn test_settings_get_set_replace() {
-        let (db, dir) = temp_db("settings");
+        let (db, dir) = temp_history_db("settings");
         assert_eq!(db.get_setting("missing"), None);
         db.set_setting("lang", "ru").unwrap();
         assert_eq!(db.get_setting("lang"), Some("ru".to_string()));
@@ -446,7 +491,7 @@ mod tests {
 
     #[test]
     fn test_get_all_settings_returns_all_pairs() {
-        let (db, dir) = temp_db("all_settings");
+        let (db, dir) = temp_history_db("all_settings");
         assert!(db.get_all_settings().unwrap().is_empty());
         db.set_setting("lang", "ru").unwrap();
         db.set_setting("theme", "dark").unwrap();
@@ -459,7 +504,7 @@ mod tests {
 
     #[test]
     fn test_audio_exists_checks_db_and_disk() {
-        let (db, dir) = temp_db("audio_exists");
+        let (db, dir) = temp_history_db("audio_exists");
         // Несуществующая запись → false.
         assert!(!db.audio_exists(999));
         // Запись с путём к реальному файлу → true.
@@ -475,7 +520,7 @@ mod tests {
 
     #[test]
     fn test_delete_recording_cascades_transcriptions() {
-        let (db, dir) = temp_db("delete");
+        let (db, dir) = temp_history_db("delete");
         let rec_id = db.add_recording("/tmp/b.raw", 3).unwrap();
         db.add_transcription(rec_id, "текст", "m", "t").unwrap();
         db.delete_recording(rec_id).unwrap();
@@ -490,7 +535,7 @@ mod tests {
 
     #[test]
     fn test_clear_empties_history() {
-        let (db, dir) = temp_db("clear");
+        let (db, dir) = temp_history_db("clear");
         let r1 = db.add_recording("/tmp/c1.raw", 1).unwrap();
         db.add_transcription(r1, "t1", "m", "t").unwrap();
         db.add_recording("/tmp/c2.raw", 2).unwrap();
@@ -502,7 +547,7 @@ mod tests {
 
     #[test]
     fn test_cleanup_old_recordings_guard_and_recent() {
-        let (db, dir) = temp_db("cleanup");
+        let (db, dir) = temp_history_db("cleanup");
         db.add_recording("/tmp/recent.raw", 1).unwrap();
         // hours == 0 → выключено, ничего не удаляет.
         assert_eq!(db.cleanup_old_recordings(0).unwrap(), 0);
@@ -515,7 +560,7 @@ mod tests {
 
     #[test]
     fn test_export_txt_and_csv() {
-        let (db, dir) = temp_db("export");
+        let (db, dir) = temp_history_db("export");
         let rec_id = db.add_recording("/tmp/e.raw", 7).unwrap();
         db.add_transcription(rec_id, "образец текста", "gigaam-v3", "gigaam")
             .unwrap();

@@ -1,0 +1,38 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "instructions": ["CLAUDE.md"],
+  "permissions": [
+    { "action": "shell", "resource": "rm -rf /", "effect": "deny" },
+    { "action": "shell", "resource": "rm -rf /home", "effect": "deny" },
+    { "action": "shell", "resource": "rm -rf /home/py-art", "effect": "deny" },
+    { "action": "shell", "resource": "rm -rf ~", "effect": "deny" },
+    { "action": "shell", "resource": "mkfs*", "effect": "deny" },
+    { "action": "shell", "resource": "dd *of=/dev/*", "effect": "deny" },
+    { "action": "shell", "resource": "shutdown*", "effect": "deny" },
+    { "action": "shell", "resource": "reboot*", "effect": "deny" },
+    { "action": "shell", "resource": "poweroff*", "effect": "deny" },
+    { "action": "shell", "resource": "halt*", "effect": "deny" },
+    { "action": "shell", "resource": "git push *", "effect": "ask" }
+  ],
+  "mcp": {
+    "servers": {
+      "arcana-codex": {
+        "type": "local",
+        "command": ["/home/py-art/.local/bin/arcana-codex-mcp"]
+      },
+      "memanto": {
+        "type": "local",
+        "command": ["memanto-mcp"],
+        "environment": {
+          "MEMANTO_DEFAULT_AGENT_ID": "project-arcanaglyph",
+          "MEMANTO_AGENT_AUTO_CREATE": "false"
+        }
+      },
+      "chrome-devtools": {
+        "type": "local",
+        "command": ["npx", "-y", "chrome-devtools-mcp@latest"],
+        "disabled": true
+      }
+    }
+  }
+}

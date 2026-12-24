@@ -61,11 +61,15 @@ paths = [
 [[audit.defer]]
 file = "crates/arcanaglyph-core/src/history.rs"
 symbol = "map_recording_row"
+block = "structural_clones"
+review_after = "2027-06-24"
 reason = "idiomatic rusqlite row-mapper; clone-detector FP on Ok(T{row.get}) shape, distinct target type"
 
 [[audit.defer]]
 file = "crates/arcanaglyph-core/src/history.rs"
 symbol = "map_transcription_row"
+block = "structural_clones"
+review_after = "2027-06-24"
 reason = "idiomatic rusqlite row-mapper; clone-detector FP on Ok(T{row.get}) shape, distinct target type"
 
 # add_recording и add_transcription (structural clone sim 0.94) УЖЕ дедуплицированы через
@@ -79,11 +83,15 @@ reason = "idiomatic rusqlite row-mapper; clone-detector FP on Ok(T{row.get}) sha
 [[audit.defer]]
 file = "crates/arcanaglyph-core/src/history.rs"
 symbol = "add_recording"
+block = "structural_clones"
+review_after = "2027-06-24"
 reason = "already deduplicated via shared execute_write helper; residual clone is only the Utc::now() + execute_write call whose varying SQL/params/err_ctx ARE the helper args; ts sits at different param positions so no further helper possible"
 
 [[audit.defer]]
 file = "crates/arcanaglyph-core/src/history.rs"
 symbol = "add_transcription"
+block = "structural_clones"
+review_after = "2027-06-24"
 reason = "already deduplicated via shared execute_write helper; residual clone is only the Utc::now() + execute_write call whose varying SQL/params/err_ctx ARE the helper args; ts sits at different param positions so no further helper possible"
 
 # gsettings_get (linux) и system_proxy_url (macos) под разными cfg(target_os) —
@@ -93,11 +101,15 @@ reason = "already deduplicated via shared execute_write helper; residual clone i
 [[audit.defer]]
 file = "crates/arcanaglyph-app/src/net.rs"
 symbol = "gsettings_get"
+block = "structural_clones"
+review_after = "2027-06-24"
 reason = "platform-gated cfg(linux); clone-detector FP on Command::output shape vs macos scutil path"
 
 [[audit.defer]]
 file = "crates/arcanaglyph-app/src/net.rs"
 symbol = "system_proxy_url"
+block = "structural_clones"
+review_after = "2027-06-24"
 reason = "platform-gated cfg per-OS; clone-detector FP on process-launch shape, distinct postprocessing"
 
 # set_autostart существует в 4 cfg(target_os)-вариантах (linux .desktop / windows
@@ -110,6 +122,8 @@ reason = "platform-gated cfg per-OS; clone-detector FP on process-launch shape, 
 [[audit.defer]]
 file = "crates/arcanaglyph-app/src/setup/bootstrap.rs"
 symbol = "set_autostart"
+block = "structural_clones"
+review_after = "2027-06-24"
 reason = "platform-gated cfg per-OS (linux/windows/macos/other); clone-detector FP on file write-or-remove shape; macos branch unbuildable locally and not in CI until macos port"
 
 # GigaAmTranscriber::transcribe (CTC) и GigaAmRnntTranscriber::transcribe (RNN-T) —
@@ -123,11 +137,15 @@ reason = "platform-gated cfg per-OS (linux/windows/macos/other); clone-detector 
 [[audit.defer]]
 file = "crates/arcanaglyph-core/src/gigaam/transcriber.rs"
 symbol = "transcribe"
+block = "structural_clones"
+review_after = "2027-06-24"
 reason = "distinct STT architecture (CTC single-session + ctc_greedy_decode); shared prologue already extracted to mel::prepare_mel_input; residual clone is divergent ORT-tensor boilerplate"
 
 [[audit.defer]]
 file = "crates/arcanaglyph-core/src/gigaam/transcriber_rnnt.rs"
 symbol = "transcribe"
+block = "structural_clones"
+review_after = "2027-06-24"
 reason = "distinct STT architecture (RNN-T encoder + autoregressive greedy_decode); shared prologue already extracted to mel::prepare_mel_input; residual clone is divergent ORT-tensor boilerplate"
 
 # HistoryDB (history.rs) — divergent-change/split-file находка без реального seam.
@@ -141,6 +159,8 @@ reason = "distinct STT architecture (RNN-T encoder + autoregressive greedy_decod
 [[audit.defer]]
 file = "crates/arcanaglyph-core/src/history.rs"
 symbol = "HistoryDB"
+block = "divergent_change"
+review_after = "2027-06-24"
 reason = "cohesive DAO (all methods share conn + lock_conn/execute_write); extract_module_suggestion finds no real prod seam (only a test cluster); score is base size/churn factors, no actionable recommendation"
 
 # CoreConfig (config.rs) — split-file находка без реального seam. file_health.recommendations
@@ -153,6 +173,8 @@ reason = "cohesive DAO (all methods share conn + lock_conn/execute_write); extra
 [[audit.defer]]
 file = "crates/arcanaglyph-core/src/config.rs"
 symbol = "CoreConfig"
+block = "divergent_change"
+review_after = "2027-06-24"
 reason = "cohesive config module (lcom4=1); no real prod seam (extract clusters test-contaminated); godobject flag false-positive from trivial accessor/serde-default count; TranscriberType already decoupled, extracting is pure relocation"
 
 # Long-parameter-list находки в audio.rs (группа E2). Реальный clump был только у
@@ -170,16 +192,22 @@ reason = "cohesive config module (lcom4=1); no real prod seam (extract clusters 
 [[audit.defer]]
 file = "crates/arcanaglyph-core/src/audio.rs"
 symbol = "finalize_transcription"
+block = "long_parameter_list"
+review_after = "2027-06-24"
 reason = "heterogeneous finalize orchestrator; 4/7 args already objects, residual scalars (streaming/state/recording_start) are not a data-clump; single caller; clippy too_many_arguments (>7) silent"
 
 [[audit.defer]]
 file = "crates/arcanaglyph-core/src/audio.rs"
 symbol = "should_stop_on_silence"
+block = "long_parameter_list"
+review_after = "2027-06-24"
 reason = "pure decision fn covered by test_should_stop_on_silence; durations passed explicitly by-design for testability, a Parameter Object would break the unit test"
 
 [[audit.defer]]
 file = "crates/arcanaglyph-core/src/audio.rs"
 symbol = "track_speech_and_check_stop"
+block = "long_parameter_list"
+review_after = "2027-06-24"
 reason = "single caller, below clippy threshold; params already an object, residual computed Durations + &mut state are not a cohesive group"
 
 # Long-parameter-list находки в engine/record_session.rs (группа E3). Реальный clump —
@@ -196,11 +224,15 @@ reason = "single caller, below clippy threshold; params already an object, resid
 [[audit.defer]]
 file = "crates/arcanaglyph-core/src/engine/record_session.rs"
 symbol = "resolve_reloaded_transcriber"
+block = "long_parameter_list"
+review_after = "2027-06-24"
 reason = "model-pool clump already extracted into ModelPool (7->5); residual 5 params are heterogeneous and essential (need_reload/current/config/pool/event_tx), not groupable; 5 = detector threshold, clippy (>7) silent"
 
 [[audit.defer]]
 file = "crates/arcanaglyph-core/src/engine/record_session.rs"
 symbol = "finalize_recording"
+block = "long_parameter_list"
+review_after = "2027-06-24"
 reason = "heterogeneous delivery orchestrator (rec/config/history_db/window_visible/flags/event_tx), not a data-clump; single caller; already marked #[allow(clippy::too_many_arguments)] by author"
 
 # Dead-code verify TS (группа G1). Cross-check (references + grep_with_kind): три
@@ -220,16 +252,22 @@ reason = "heterogeneous delivery orchestrator (rec/config/history_db/window_visi
 [[audit.defer]]
 file = "frontend/src/features/page-navigation/page-navigation.ts"
 symbol = "getCurrentPage"
+block = "dead_code"
+review_after = "2027-06-24"
 reason = "test-observability getter for private currentPage; 2 navigation tests verify page state only through it; by-design for testability, not dead"
 
 [[audit.defer]]
 file = "frontend/src/shared/lib/tauri.ts"
 symbol = "errorMessage"
+block = "dead_code"
+review_after = "2027-06-24"
 reason = "shared/lib error-normalization utility symmetric to live errorHint/isCancelled; covered by unit test; valid shared-API candidate for prod catch blocks, not dead"
 
 [[audit.defer]]
 file = "frontend/src/shared/lib/tauri.ts"
 symbol = "tryInvoke"
+block = "dead_code"
+review_after = "2027-06-24"
 reason = "shared/lib safe-invoke wrapper (returns null on error); covered by unit test; valid shared-API, prod currently uses direct invoke+try/catch"
 
 # Dead-code verify Rust (группа G2). who_calls → 0 прод-вызовов, но references cross-check:
@@ -241,11 +279,15 @@ reason = "shared/lib safe-invoke wrapper (returns null on error); covered by uni
 [[audit.defer]]
 file = "crates/arcanaglyph-core/src/history.rs"
 symbol = "get_all_settings"
+block = "dead_code"
+review_after = "2027-06-24"
 reason = "pub DAO method symmetric to live get_setting/set_setting; covered by test_get_all_settings_returns_all_pairs; dead-code FP on tested crate-surface API"
 
 [[audit.defer]]
 file = "crates/arcanaglyph-core/src/history.rs"
 symbol = "audio_exists"
+block = "dead_code"
+review_after = "2027-06-24"
 reason = "pub DAO guard method (db + disk check); covered by test_audio_exists_checks_db_and_disk; dead-code FP on tested crate-surface API"
 
 # Engine-id строковые литералы в models/{installed,registry,download}.rs (backlog round2 M2).
@@ -260,16 +302,19 @@ reason = "pub DAO guard method (db + disk check); covered by test_audio_exists_c
 [[audit.defer]]
 file = "crates/arcanaglyph-app/src/models/installed.rs"
 block = "magic_number"
+review_after = "2027-06-24"
 reason = "engine-id &str-match is idiomatic input parsing (mirror of TranscriberType::from_id); model-file names are check-specific, not engine-id drift; enum conversion would add app->core coupling and change unknown-handling"
 
 [[audit.defer]]
 file = "crates/arcanaglyph-app/src/models/registry.rs"
 block = "magic_number"
+review_after = "2027-06-24"
 reason = "engine-id &str-match is idiomatic input parsing (mirror of TranscriberType::from_id); model-file names are check-specific, not engine-id drift; enum conversion would add app->core coupling and change unknown-handling"
 
 [[audit.defer]]
 file = "crates/arcanaglyph-app/src/models/download.rs"
 block = "magic_number"
+review_after = "2027-06-24"
 reason = "engine-id &str-match is idiomatic input parsing (mirror of TranscriberType::from_id); model-file names are check-specific, not engine-id drift; enum conversion would add app->core coupling and change unknown-handling"
 
 # find_similar ловит трио register_gnome_hotkeys / register_gnome_hotkeys_linux (commands/
@@ -282,6 +327,8 @@ reason = "engine-id &str-match is idiomatic input parsing (mirror of Transcriber
 [[audit.defer]]
 file = "crates/arcanaglyph-app/src/setup/app_setup.rs"
 symbol = "ensure_gnome_hotkeys"
+block = "semantic_clones"
+review_after = "2027-06-24"
 reason = "clone-detector FP: command->impl->probe pattern with distinct roles (Tauri delegate / gsettings writer / gsettings prober+XKB), sim 0.90 from shared gsettings theme not duplicated code; real dup extracted to gsettings_get_keybinding in B1"
 
 # gigaam/mel.rs hz_to_mel/mel_to_hz (HTK: 2595*log10) и qwen3asr/mel.rs slaney_hz_to_mel/
@@ -290,6 +337,8 @@ reason = "clone-detector FP: command->impl->probe pattern with distinct roles (T
 [[audit.defer]]
 file = "crates/arcanaglyph-core/src/gigaam/mel.rs"
 symbol = "hz_to_mel"
+block = "semantic_clones"
+review_after = "2027-06-24"
 reason = "HTK mel formula (2595*log10) distinct from qwen3asr Slaney (f_sp/logstep); shared dsp helper would merge incompatible scales; both engines keep own tested conversions"
 
 # grant_portal_now / run_grant_portal_and_exit / spawn_portal_warmup (sim 0.89) — общая логика
@@ -299,6 +348,8 @@ reason = "HTK mel formula (2595*log10) distinct from qwen3asr Slaney (f_sp/logst
 [[audit.defer]]
 file = "crates/arcanaglyph-app/src/setup/app_setup.rs"
 symbol = "spawn_portal_warmup"
+block = "semantic_clones"
+review_after = "2027-06-24"
 reason = "portal-warmup clone FP: shared logic already in core warmup_remote_desktop; three context-specific wrappers with incompatible signatures (IPC Result / CLI never-exit / background spawn), nothing to unify"
 
 # CustomSelectHandle.setValue/getValue — вызываются только тестом (prod bindCustomSelect
@@ -308,9 +359,13 @@ reason = "portal-warmup clone FP: shared logic already in core warmup_remote_des
 [[audit.defer]]
 file = "frontend/src/shared/ui/custom-select.ts"
 symbol = "setValue"
+block = "dead_code"
+review_after = "2027-06-24"
 reason = "CustomSelectHandle get/set — intentional public API of the select component (author extracted from main.ts inline with doc-comments); prod uses onChange, methods covered by unit test; not dead code"
 
 [[audit.defer]]
 file = "frontend/src/shared/ui/custom-select.ts"
 symbol = "getValue"
+block = "dead_code"
+review_after = "2027-06-24"
 reason = "CustomSelectHandle get/set — intentional public API of the select component (author extracted from main.ts inline with doc-comments); prod uses onChange, methods covered by unit test; not dead code"

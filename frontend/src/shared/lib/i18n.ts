@@ -8,5 +8,6 @@
 // re-export на полноценную реализацию, остальной код не изменится.
 
 export const i18n = window.i18n;
+/** Короткий доступ к `i18n.t(path, vars)` без обращения к `window` напрямую. */
 export const t = (path: string, vars?: Record<string, unknown>): string =>
   i18n.t(path, vars);

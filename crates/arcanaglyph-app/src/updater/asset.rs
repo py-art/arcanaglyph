@@ -43,16 +43,14 @@ pub fn release_has_installable_asset(release: &serde_json::Value) -> bool {
     })
 }
 
-/// Возвращает `browser_download_url` готового к установке asset'а под текущую
-/// платформу (`INSTALLABLE_ASSET_EXT`, `state == "uploaded"`) из JSON релиза,
-/// или None. Используется Windows-веткой apply_update для авто-скачивания
-/// установщика. Условие отбора то же, что в `release_has_installable_asset`.
-pub fn installable_asset_url(release: &serde_json::Value) -> Option<String> {
+/// Общий отбор `browser_download_url` загруженного (`state == "uploaded"`)
+/// asset'а, имя которого удовлетворяет `matches`.
+fn uploaded_asset_url(release: &serde_json::Value, matches: impl Fn(&str) -> bool) -> Option<String> {
     release.get("assets").and_then(|v| v.as_array()).and_then(|assets| {
         assets.iter().find_map(|a| {
             let name = a.get(ASSET_KEY_NAME).and_then(|n| n.as_str())?;
             let state = a.get(ASSET_KEY_STATE).and_then(|s| s.as_str())?;
-            if name.ends_with(INSTALLABLE_ASSET_EXT) && state == ASSET_STATE_UPLOADED {
+            if matches(name) && state == ASSET_STATE_UPLOADED {
                 a.get("browser_download_url")
                     .and_then(|u| u.as_str())
                     .map(str::to_string)
@@ -63,14 +61,26 @@ pub fn installable_asset_url(release: &serde_json::Value) -> Option<String> {
     })
 }
 
-/// Скачивает JSON последнего релиза и возвращает URL установочного asset'а под
-/// текущую платформу. В отличие от `check_for_update`, НЕ использует ETag-кэш —
-/// на нажатие «Обновить» нужен свежий релиз именно сейчас. Сетевая функция,
-/// в unit-тестах не покрывается (логика отбора покрыта тестом на
-/// `installable_asset_url`). Компилируется на всех платформах (чтобы Linux-CI
-/// ловил ошибки), вызывается только на Windows.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub async fn fetch_installable_asset_url() -> Result<Option<String>, ArcanaError> {
+/// Возвращает `browser_download_url` загруженного asset'а с точным именем
+/// `wanted_name` (например, `SHA256SUMS.txt` / `SHA256SUMS-windows.txt`).
+pub fn asset_url_by_name(release: &serde_json::Value, wanted_name: &str) -> Option<String> {
+    uploaded_asset_url(release, |name| name == wanted_name)
+}
+
+/// Возвращает `browser_download_url` загруженного asset'а с расширением
+/// `suffix` (без учёта регистра, например `.appimage` / `.deb`).
+pub fn asset_url_by_suffix(release: &serde_json::Value, suffix: &str) -> Option<String> {
+    let suffix = suffix.to_ascii_lowercase();
+    uploaded_asset_url(release, |name| name.to_ascii_lowercase().ends_with(&suffix))
+}
+
+/// Скачивает JSON последнего релиза целиком. В отличие от `check_for_update`,
+/// НЕ использует ETag-кэш — на нажатие «Обновить» нужен свежий релиз именно
+/// сейчас. Сетевая функция, в unit-тестах не покрывается (отбор asset'ов
+/// покрыт тестами `installable_asset_url`/`asset_url_by_name`/`asset_url_by_suffix`).
+/// Вызывается Linux- и Windows-ветками apply_update.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub async fn fetch_release_json() -> Result<serde_json::Value, ArcanaError> {
     let client = crate::net::build_http_client(CHECK_TIMEOUT_SECS)?;
 
     let text = with_github_cache_bust(client.get(RELEASES_API))
@@ -83,9 +93,7 @@ pub async fn fetch_installable_asset_url() -> Result<Option<String>, ArcanaError
         .await
         .map_err(|e| ArcanaError::Internal(format!("GitHub API read: {}", e)))?;
 
-    let body: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| ArcanaError::Internal(format!("GitHub API parse: {}", e)))?;
-    Ok(installable_asset_url(&body))
+    serde_json::from_str(&text).map_err(|e| ArcanaError::Internal(format!("GitHub API parse: {}", e)))
 }
 
 #[cfg(test)]
@@ -115,7 +123,7 @@ mod tests {
                   "browser_download_url": "https://example.com/app.exe" }
             ]
         });
-        let url = installable_asset_url(&release).expect("есть asset под платформу");
+        let url = asset_url_by_suffix(&release, INSTALLABLE_ASSET_EXT).expect("есть asset под платформу");
         // INSTALLABLE_ASSET_EXT платформо-зависим: .deb на Linux, .exe на Windows.
         if INSTALLABLE_ASSET_EXT == ".deb" {
             assert_eq!(url, "https://example.com/app.deb");
@@ -132,7 +140,7 @@ mod tests {
                   "state": "starting", "browser_download_url": "https://example.com/app" }
             ]
         });
-        assert!(installable_asset_url(&release).is_none());
+        assert!(asset_url_by_suffix(&release, INSTALLABLE_ASSET_EXT).is_none());
     }
 
     #[test]
@@ -149,7 +157,7 @@ mod tests {
                 { "name": name, "state": "uploaded", "browser_download_url": "https://example.com/other" }
             ]
         });
-        assert!(installable_asset_url(&release).is_none());
+        assert!(asset_url_by_suffix(&release, INSTALLABLE_ASSET_EXT).is_none());
     }
 
     #[test]
@@ -187,5 +195,42 @@ mod tests {
     fn deb_unavailable_when_no_assets_field() {
         let release = serde_json::json!({ "tag_name": "v1.7.8" });
         assert!(!release_has_installable_asset(&release));
+    }
+
+    #[test]
+    fn asset_url_by_name_returns_only_uploaded_exact_match() {
+        let release = serde_json::json!({
+            "assets": [
+                { "name": "SHA256SUMS.txt", "state": "uploaded",
+                  "browser_download_url": "https://example.com/SHA256SUMS.txt" },
+                { "name": "SHA256SUMS-windows.txt", "state": "starting",
+                  "browser_download_url": "https://example.com/SHA256SUMS-windows.txt" }
+            ]
+        });
+        assert_eq!(
+            asset_url_by_name(&release, "SHA256SUMS.txt").as_deref(),
+            Some("https://example.com/SHA256SUMS.txt")
+        );
+        assert!(asset_url_by_name(&release, "SHA256SUMS-windows.txt").is_none());
+        assert!(asset_url_by_name(&release, "absent.txt").is_none());
+    }
+
+    #[test]
+    fn asset_url_by_suffix_matches_appimage_case_insensitively() {
+        let release = serde_json::json!({
+            "assets": [
+                { "name": "ArcanaGlyph_1.7.8_amd64.AppImage", "state": "uploaded",
+                  "browser_download_url": "https://example.com/app.AppImage" }
+            ]
+        });
+        assert_eq!(
+            asset_url_by_suffix(&release, ".appimage").as_deref(),
+            Some("https://example.com/app.AppImage")
+        );
+        assert_eq!(
+            asset_url_by_suffix(&release, ".AppImage").as_deref(),
+            Some("https://example.com/app.AppImage")
+        );
+        assert!(asset_url_by_suffix(&release, ".deb").is_none());
     }
 }

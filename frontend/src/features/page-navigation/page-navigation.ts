@@ -13,7 +13,15 @@
 
 import { closeAllCustomSelects } from '../../shared/ui/custom-select';
 
+/** Идентификаторы страниц SPA, между которыми переключает router. */
 export type PageName = 'main' | 'menu' | 'settings' | 'history' | 'about';
+
+// Значения PageName, повторяемые в навигационных ветках.
+const PAGE_MAIN = 'main';
+const PAGE_MENU = 'menu';
+
+// CSS-класс показа страницы.
+const CLASS_VISIBLE = 'visible';
 
 interface NavRefs {
   menuBtn: HTMLElement;
@@ -25,9 +33,14 @@ interface NavRefs {
 }
 
 let refs: NavRefs | null = null;
-let currentPage: PageName = 'main';
+let currentPage: PageName = PAGE_MAIN;
 const pageListeners = new Set<(page: PageName) => void>();
 
+/**
+ * Находит корневые DOM-элементы страниц и вешает обработчик кнопки «Назад»
+ * в titlebar (трёхуровневая навигация: main ↔ menu ↔ settings/history/about).
+ * Если обязательных элементов нет — no-op.
+ */
 export function initPageNavigation(): void {
   const menuBtn = document.getElementById('menu-btn');
   const menuPage = document.getElementById('menu-page');
@@ -43,34 +56,42 @@ export function initPageNavigation(): void {
   //   menu                          → main (вернуться на главный)
   //   settings / history / about    → menu (на один уровень вверх)
   menuBtn.addEventListener('click', () => {
-    if (currentPage === 'main') {
-      showPage('menu');
-    } else if (currentPage === 'menu') {
-      showPage('main');
+    if (currentPage === PAGE_MAIN) {
+      showPage(PAGE_MENU);
+    } else if (currentPage === PAGE_MENU) {
+      showPage(PAGE_MAIN);
     } else {
-      showPage('menu');
+      showPage(PAGE_MENU);
     }
   });
 }
 
+/**
+ * Переключает видимость страниц (`.visible`), обновляет состояние кнопки
+ * «Назад», закрывает открытые dropdown'ы и уведомляет подписчиков
+ * (`subscribePage`). До `initPageNavigation` — no-op.
+ */
 export function showPage(page: PageName): void {
   if (!refs) return;
-  refs.contentEl.style.display = page === 'main' ? '' : 'none';
-  refs.menuPage.classList.toggle('visible', page === 'menu');
-  refs.settingsPage.classList.toggle('visible', page === 'settings');
-  if (refs.historyPage) refs.historyPage.classList.toggle('visible', page === 'history');
-  if (refs.aboutPage) refs.aboutPage.classList.toggle('visible', page === 'about');
-  refs.menuBtn.classList.toggle('back', page !== 'main');
+  refs.contentEl.style.display = page === PAGE_MAIN ? '' : 'none';
+  refs.menuPage.classList.toggle(CLASS_VISIBLE, page === PAGE_MENU);
+  refs.settingsPage.classList.toggle(CLASS_VISIBLE, page === 'settings');
+  if (refs.historyPage) refs.historyPage.classList.toggle(CLASS_VISIBLE, page === 'history');
+  if (refs.aboutPage) refs.aboutPage.classList.toggle(CLASS_VISIBLE, page === 'about');
+  refs.menuBtn.classList.toggle('back', page !== PAGE_MAIN);
   // Закрываем все открытые dropdown'ы при смене страницы — иначе portal-менюшка
   // зависнет в body после перехода (legacy main.ts делал closeAllDropdowns()
   // прямо в showPage-reassignment).
   closeAllCustomSelects();
   currentPage = page;
   pageListeners.forEach(l => {
-    try { l(page); } catch { /* listener errors не должны ломать nav */ }
+    // Ошибка одного listener'а не должна ломать навигацию, но должна быть
+    // видна в консоли: без лога сбой подписчика теряется молча.
+    try { l(page); } catch (err) { console.error(`page listener failed (page: ${page}):`, err); }
   });
 }
 
+/** Текущая показанная страница; навигационные тесты проверяют состояние только через него. */
 export function getCurrentPage(): PageName {
   return currentPage;
 }

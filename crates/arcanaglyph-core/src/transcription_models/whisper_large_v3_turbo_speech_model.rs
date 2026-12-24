@@ -13,6 +13,8 @@
 
 use super::SpeechModelInfo;
 
+/// Метаданные Whisper Large V3 Turbo для реестра моделей: id, имя, URL
+/// ggml-файла и порог минимального размера.
 pub static MODEL: SpeechModelInfo = SpeechModelInfo {
     id: "whisper-large-v3-turbo",
     display_name: "Whisper Large V3 Turbo",

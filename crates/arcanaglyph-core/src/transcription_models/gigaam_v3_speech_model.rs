@@ -13,6 +13,8 @@
 
 use super::SpeechModelInfo;
 
+/// Метаданные GigaAM v3 E2E CTC для реестра моделей: id, имя, URL модели и
+/// словаря, порог размера главного файла.
 pub static MODEL: SpeechModelInfo = SpeechModelInfo {
     id: "gigaam-v3-e2e-ctc",
     display_name: "GigaAM v3 E2E CTC",

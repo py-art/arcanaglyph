@@ -29,10 +29,31 @@ interface UpdateInfo {
   published_at: string;
 }
 
+// Режимы баннера: общие значения `BannerState.kind` для render и обработчиков.
+const KIND_IDLE = 'idle';
+const KIND_AVAILABLE = 'available';
+const KIND_APPLYING = 'applying';
+
+// CSS-класс показа баннера и DOM-событие клика.
+const CLASS_VISIBLE = 'visible';
+const EVENT_CLICK = 'click';
+
+// Тип toast-уведомления об ошибке.
+const TOAST_ERROR = 'error';
+
+// Интервал опроса завершения установки (мс).
+const INSTALL_POLL_MS = 1500;
+
+// Длительности toast-уведомлений (мс).
+const TOAST_MS_APPLY_STARTED = 5000;
+const TOAST_MS_APPLY_FAILED = 6000;
+const TOAST_MS_NOTES_FAILED = 4000;
+const TOAST_MS_RESTART_FAILED = 6000;
+
 type BannerState =
-  | { kind: 'idle' }
-  | { kind: 'available'; info: UpdateInfo }
-  | { kind: 'applying'; version: string };
+  | { kind: typeof KIND_IDLE }
+  | { kind: typeof KIND_AVAILABLE; info: UpdateInfo }
+  | { kind: typeof KIND_APPLYING; version: string };
 
 // DOM-элементы баннера. applyBtn/restartBtn — кнопки (нужен .disabled).
 interface Refs {
@@ -114,18 +135,18 @@ function startInstallPoll(ctx: Ctx): void {
     }
   };
   void check();
-  ctx.installPollTimer = setInterval(() => void check(), 1500);
+  ctx.installPollTimer = setInterval(() => void check(), INSTALL_POLL_MS);
 }
 
 function render(ctx: Ctx, next: BannerState): void {
   ctx.state = next;
   const r = ctx.refs;
   switch (next.kind) {
-    case 'idle':
+    case KIND_IDLE:
       stopInstallPoll(ctx);
-      r.banner.classList.remove('visible');
+      r.banner.classList.remove(CLASS_VISIBLE);
       return;
-    case 'available':
+    case KIND_AVAILABLE:
       stopInstallPoll(ctx);
       r.versionEl.textContent = next.info.latest_version;
       r.textAvailable.hidden = false;
@@ -134,9 +155,9 @@ function render(ctx: Ctx, next: BannerState): void {
       r.actionsAvailable.hidden = false;
       r.actionsApplying.hidden = true;
       r.applyBtn.disabled = false;
-      r.banner.classList.add('visible');
+      r.banner.classList.add(CLASS_VISIBLE);
       return;
-    case 'applying':
+    case KIND_APPLYING:
       r.applyingVersionEl.textContent = next.version;
       r.textAvailable.hidden = true;
       r.textApplying.hidden = false;
@@ -145,7 +166,7 @@ function render(ctx: Ctx, next: BannerState): void {
       r.actionsApplying.hidden = false;
       // disabled до подтверждения установки; разблокирует startInstallPoll.
       r.restartBtn.disabled = true;
-      r.banner.classList.add('visible');
+      r.banner.classList.add(CLASS_VISIBLE);
       startInstallPoll(ctx);
       return;
   }
@@ -154,51 +175,52 @@ function render(ctx: Ctx, next: BannerState): void {
 // Кнопки available-режима: «Обновить» / «Что нового» / «×».
 function wireAvailableActions(ctx: Ctx): void {
   const r = ctx.refs;
-  r.applyBtn.addEventListener('click', async () => {
-    if (ctx.state.kind !== 'available') return;
+  r.applyBtn.addEventListener(EVENT_CLICK, async () => {
+    if (ctx.state.kind !== KIND_AVAILABLE) return;
     const info = ctx.state.info;
     // Переключаем UI до invoke — пользователь видит мгновенный фидбек,
     // даже если терминал ещё стартует.
-    render(ctx, { kind: 'applying', version: info.latest_version });
+    render(ctx, { kind: KIND_APPLYING, version: info.latest_version });
     try {
       await invoke('apply_update', { latestVersion: info.latest_version });
-      showToast(t('update.toast_terminal_started'), 'success', 5000);
+      showToast(t('update.toast_terminal_started'), 'success', TOAST_MS_APPLY_STARTED);
     } catch (e) {
       // Откат: backend сам очистил applying_version при ошибке.
-      render(ctx, { kind: 'available', info });
-      showToast(t('update.toast_apply_failed', { err: String(e) }), 'error', 6000);
+      render(ctx, { kind: KIND_AVAILABLE, info });
+      showToast(t('update.toast_apply_failed', { err: String(e) }), TOAST_ERROR, TOAST_MS_APPLY_FAILED);
     }
   });
 
-  r.notesBtn.addEventListener('click', async () => {
-    if (ctx.state.kind !== 'available') return;
+  r.notesBtn.addEventListener(EVENT_CLICK, async () => {
+    if (ctx.state.kind !== KIND_AVAILABLE) return;
     try {
       await invoke('open_release_notes', { url: ctx.state.info.release_url });
     } catch (e) {
-      showToast(String(e), 'error', 4000);
+      showToast(String(e), TOAST_ERROR, TOAST_MS_NOTES_FAILED);
     }
   });
 
-  r.dismissBtn.addEventListener('click', async () => {
-    if (ctx.state.kind !== 'available') {
-      render(ctx, { kind: 'idle' });
+  r.dismissBtn.addEventListener(EVENT_CLICK, async () => {
+    if (ctx.state.kind !== KIND_AVAILABLE) {
+      render(ctx, { kind: KIND_IDLE });
       return;
     }
     const version = ctx.state.info.latest_version;
     try {
       await invoke('dismiss_update', { version });
-    } catch {
-      // swallow — UI всё равно скрываем
+    } catch (err) {
+      // UI всё равно скрываем; лог нужен, чтобы вернувшийся баннер было чем объяснить
+      console.warn('dismiss_update failed:', err);
     }
-    render(ctx, { kind: 'idle' });
+    render(ctx, { kind: KIND_IDLE });
   });
 }
 
 // Кнопки applying-режима: «Перезапустить» / «×».
 function wireApplyingActions(ctx: Ctx): void {
   const r = ctx.refs;
-  r.restartBtn.addEventListener('click', async () => {
-    if (ctx.state.kind !== 'applying') return;
+  r.restartBtn.addEventListener(EVENT_CLICK, async () => {
+    if (ctx.state.kind !== KIND_APPLYING) return;
     r.restartBtn.disabled = true;
     try {
       await invoke('restart_app');
@@ -206,17 +228,18 @@ function wireApplyingActions(ctx: Ctx): void {
       // отрабатывает асинхронно, фронт ещё живёт ~миллисекунды).
     } catch (e) {
       r.restartBtn.disabled = false;
-      showToast(t('update.toast_restart_failed', { err: String(e) }), 'error', 6000);
+      showToast(t('update.toast_restart_failed', { err: String(e) }), TOAST_ERROR, TOAST_MS_RESTART_FAILED);
     }
   });
 
-  r.dismissApplyingBtn.addEventListener('click', async () => {
+  r.dismissApplyingBtn.addEventListener(EVENT_CLICK, async () => {
     try {
       await invoke('clear_update_applying');
-    } catch {
-      // swallow
+    } catch (err) {
+      // UI всё равно скрываем; лог нужен, чтобы applying-баннер не вернулся молча
+      console.warn('clear_update_applying failed:', err);
     }
-    render(ctx, { kind: 'idle' });
+    render(ctx, { kind: KIND_IDLE });
   });
 }
 
@@ -226,17 +249,17 @@ function wireBannerSources(ctx: Ctx): void {
   (window as Window & { __showUpdateBanner?: (info: UpdateInfo) => void }).__showUpdateBanner =
     (info: UpdateInfo): void => {
       // Manual-вызов из About не должен перетирать applying-режим.
-      if (ctx.state.kind === 'applying') return;
-      render(ctx, { kind: 'available', info });
+      if (ctx.state.kind === KIND_APPLYING) return;
+      render(ctx, { kind: KIND_AVAILABLE, info });
     };
 
   void listen<UpdateInfo>('update://available', e => {
-    if (ctx.state.kind === 'applying') return;
-    render(ctx, { kind: 'available', info: e.payload });
+    if (ctx.state.kind === KIND_APPLYING) return;
+    render(ctx, { kind: KIND_AVAILABLE, info: e.payload });
   });
 
   void listen<string>('update://applying', e => {
-    render(ctx, { kind: 'applying', version: e.payload });
+    render(ctx, { kind: KIND_APPLYING, version: e.payload });
   });
 
   // На mount — проверяем persistent applying_version. Если есть — сразу
@@ -244,18 +267,23 @@ function wireBannerSources(ctx: Ctx): void {
   // может прийти после первого render'а).
   void invoke<string | null>('get_update_applying')
     .then(v => {
-      if (v && ctx.state.kind === 'idle') {
-        render(ctx, { kind: 'applying', version: v });
+      if (v && ctx.state.kind === KIND_IDLE) {
+        render(ctx, { kind: KIND_APPLYING, version: v });
       }
     })
     .catch(() => { /* ignore */ });
 }
 
+/**
+ * Инициализирует баннер обновлений: находит DOM-элементы, подписывается на
+ * update-события и восстанавливает applying-режим, если обновление уже
+ * применяется. Если обязательных элементов нет — no-op.
+ */
 export function mountUpdateBanner(): void {
   const refs = queryRefs();
   if (!refs) return;
 
-  const ctx: Ctx = { refs, state: { kind: 'idle' }, installPollTimer: null };
+  const ctx: Ctx = { refs, state: { kind: KIND_IDLE }, installPollTimer: null };
 
   wireAvailableActions(ctx);
   wireApplyingActions(ctx);

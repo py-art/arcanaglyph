@@ -14,6 +14,8 @@ const GSETTINGS: &str = "gsettings";
 const GNOME_SHELL_SCHEMA: &str = "org.gnome.shell";
 /// Ключ со списком включённых расширений в схеме gnome-shell.
 const ENABLED_EXTENSIONS_KEY: &str = "enabled-extensions";
+/// Подкоманда gsettings для чтения значения ключа.
+const GSETTINGS_GET: &str = "get";
 
 /// Источник файлов расширения (production: /usr/share/arcanaglyph/extension/...,
 /// dev: <repo_root>/extension/...). Возвращаем первый существующий путь.
@@ -57,6 +59,10 @@ pub struct WidgetExtensionStatus {
     enabled: bool,   // в gsettings org.gnome.shell enabled-extensions
 }
 
+/// Tauri-команда статуса GNOME-расширения виджета: есть ли файлы расширения
+/// в источнике (`available`), установлено ли оно в user dir (`installed`) и
+/// включено ли в gsettings (`enabled`). На не-Linux возвращает all-false:
+/// расширение GNOME существует только на Linux.
 #[tauri::command]
 pub fn widget_extension_status() -> WidgetExtensionStatus {
     // GNOME-расширение есть только на Linux. На Windows/macOS возвращаем all-false:
@@ -86,7 +92,7 @@ fn widget_extension_status_linux() -> WidgetExtensionStatus {
     // Читаем enabled-extensions через gsettings — самый надёжный способ.
     // Если gsettings нет (не GNOME) — enabled=false.
     let enabled = std::process::Command::new(GSETTINGS)
-        .args(["get", GNOME_SHELL_SCHEMA, ENABLED_EXTENSIONS_KEY])
+        .args([GSETTINGS_GET, GNOME_SHELL_SCHEMA, ENABLED_EXTENSIONS_KEY])
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
@@ -132,10 +138,12 @@ pub fn install_widget_extension() -> Result<bool, String> {
         std::fs::create_dir_all(&dst).map_err(|e| format!("mkdir {}: {}", dst.display(), e))?;
         copy_dir_recursive(&src, &dst).map_err(|e| format!("copy {}→{}: {}", src.display(), dst.display(), e))?;
         let schemas_dir = dst.join("schemas");
-        if schemas_dir.is_dir() {
-            let _ = std::process::Command::new("glib-compile-schemas")
+        if schemas_dir.is_dir()
+            && let Err(e) = std::process::Command::new("glib-compile-schemas")
                 .arg(&schemas_dir)
-                .output();
+                .output()
+        {
+            tracing::warn!("Не удалось перекомпилировать схемы расширения: {}", e);
         }
         tracing::info!("Файлы расширения скопированы в {}", dst.display());
     } else {
@@ -170,7 +178,7 @@ fn ext_version_matches(src: &std::path::Path, dst: &std::path::Path) -> bool {
 /// Проверяет, есть ли UUID в enabled-extensions через gsettings.
 fn is_extension_enabled(uuid: &str) -> Result<bool, String> {
     let out = std::process::Command::new(GSETTINGS)
-        .args(["get", GNOME_SHELL_SCHEMA, ENABLED_EXTENSIONS_KEY])
+        .args([GSETTINGS_GET, GNOME_SHELL_SCHEMA, ENABLED_EXTENSIONS_KEY])
         .output()
         .map_err(|e| format!("gsettings get: {}", e))?;
     if !out.status.success() {
@@ -212,7 +220,7 @@ fn format_gvariant_strings(list: &[String]) -> String {
 /// UUID, пишет обратно. Если состояние уже правильное — no-op.
 fn set_extension_enabled(uuid: &str, enable: bool) -> Result<(), String> {
     let out = std::process::Command::new(GSETTINGS)
-        .args(["get", GNOME_SHELL_SCHEMA, ENABLED_EXTENSIONS_KEY])
+        .args([GSETTINGS_GET, GNOME_SHELL_SCHEMA, ENABLED_EXTENSIONS_KEY])
         .output()
         .map_err(|e| format!("gsettings get: {}", e))?;
     if !out.status.success() {

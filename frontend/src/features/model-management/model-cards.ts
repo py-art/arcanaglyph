@@ -15,6 +15,7 @@ import { listen } from '../../shared/lib/tauri';
 import { i18n } from '../../shared/lib/i18n';
 import { showToast } from '../../shared/ui/toast';
 import { downloadModel, deleteModel, getModels, type ModelDescriptor } from '../../entities/model/api';
+import { modelPathFieldFor } from '../../entities/model/model-path';
 import { settingsState } from '../settings/state';
 
 interface ProgressSnapshot {
@@ -26,17 +27,43 @@ interface ProgressSnapshot {
 
 const activeDownloads = new Map<string, ProgressSnapshot>();
 
+// Селекторы элементов карточки, которые ищутся в нескольких местах.
+const SEL_DOWNLOAD_BTN = '.model-download-btn';
+const SEL_PATH_INPUT = '.model-path-input';
+
+// Повторяющееся DOM-событие.
+const EVENT_CLICK = 'click';
+
+// i18n-ключи, дублируемые в тексте и data-атрибутах.
+const I18N_DOWNLOADING = 'model.downloading';
+const I18N_NOT_AVAILABLE = 'model.not_available';
+const I18N_DOWNLOAD = 'model.download';
+
+// Длительности toast-уведомлений (мс).
+const TOAST_MS_SHORT = 1500;
+const TOAST_MS_DEFAULT = 3000;
+
 // Колбэк для триггера checkChanges из родительской settings-feature.
 // Регистрируется через initModelCards({ onChange }).
 let onChangeCallback: (() => void) | null = null;
 // Колбэк для триггера полной перезагрузки settings (после download/delete).
 let reloadSettingsCallback: (() => Promise<void>) | null = null;
 
+/**
+ * Колбэки, которые settings передаёт в model-management: `onChange`
+ * пересчитывает подсветку изменений после правки карточки, `reloadSettings`
+ * заново загружает settings-страницу (после download/delete).
+ */
 export interface ModelCardsOptions {
   onChange: () => void;
   reloadSettings: () => Promise<void>;
 }
 
+/**
+ * Регистрирует обработчики карточек моделей: подписки на события скачивания
+ * (`download://progress` / `extracting` / `complete`) и запоминает колбэки
+ * родителя для перерисовки страницы.
+ */
 export function initModelCardsHandlers(opts: ModelCardsOptions): void {
   onChangeCallback = opts.onChange;
   reloadSettingsCallback = opts.reloadSettings;
@@ -60,7 +87,7 @@ export function initModelCardsHandlers(opts: ModelCardsOptions): void {
     if (!model_id) return;
     const card = document.querySelector(`.model-card[data-model-id="${model_id}"]`);
     if (!card) return;
-    const btn = card.querySelector('.model-download-btn');
+    const btn = card.querySelector(SEL_DOWNLOAD_BTN);
     if (btn) btn.textContent = i18n.t('model.extracting');
     const text = card.querySelector('.model-progress-text');
     if (text) text.textContent = i18n.t('model.extracting');
@@ -95,10 +122,10 @@ function applyProgressToCard(modelId: string): void {
       : `${prog.percent}%`;
   }
   // На время загрузки прячем кнопку «Скачать» (если в свежем рендере она есть).
-  const btn = card.querySelector<HTMLButtonElement>('.model-download-btn');
+  const btn = card.querySelector<HTMLButtonElement>(SEL_DOWNLOAD_BTN);
   if (btn) {
     btn.disabled = true;
-    btn.textContent = i18n.t('model.downloading');
+    btn.textContent = i18n.t(I18N_DOWNLOADING);
   }
 }
 
@@ -106,7 +133,7 @@ function applyProgressToCard(modelId: string): void {
 // Чистая функция — тестируется без DOM.
 function computeCardStatus(m: ModelDescriptor): { statusCls: string; statusKey: string; statusText: string } {
   if (m.available === false) {
-    return { statusCls: 'unavailable', statusKey: 'model.not_available', statusText: i18n.t('model.not_available') };
+    return { statusCls: 'unavailable', statusKey: I18N_NOT_AVAILABLE, statusText: i18n.t(I18N_NOT_AVAILABLE) };
   }
   if (m.installed) {
     return { statusCls: 'found', statusKey: 'model.installed', statusText: i18n.t('model.installed') };
@@ -117,7 +144,7 @@ function computeCardStatus(m: ModelDescriptor): { statusCls: string; statusKey: 
 // Строит innerHTML одной карточки модели. Вынесено из renderModelCards.
 function buildModelCardHtml(m: ModelDescriptor): string {
   // Для недоступных движков в шапке через ::after подставляется метка.
-  const unavailLabel = m.available === false ? i18n.t('model.not_available') : '';
+  const unavailLabel = m.available === false ? i18n.t(I18N_NOT_AVAILABLE) : '';
   const { statusCls, statusKey, statusText } = computeCardStatus(m);
   const showDownload = m.available !== false && !m.installed;
   const nameAttr = m.available === false ? ` data-unavailable-label="${unavailLabel}"` : '';
@@ -138,7 +165,7 @@ function buildModelCardHtml(m: ModelDescriptor): string {
             ${statusText}
           </span>
           <div class="model-card-actions">
-            ${showDownload ? `<button class="model-download-btn" data-id="${m.id}" data-url="${m.download_url}" data-filename="${m.default_filename}" data-type="${m.transcriber_type}" data-i18n="model.download">${i18n.t('model.download')}</button>` : ''}
+            ${showDownload ? `<button class="model-download-btn" data-id="${m.id}" data-url="${m.download_url}" data-filename="${m.default_filename}" data-type="${m.transcriber_type}" data-i18n="${I18N_DOWNLOAD}">${i18n.t(I18N_DOWNLOAD)}</button>` : ''}
             ${m.installed ? `<button class="model-delete-btn" data-id="${m.id}" data-name="${m.display_name}" data-size="${m.size}" data-path="${m.path || ''}" data-i18n="model.delete">${i18n.t('model.delete')}</button>` : ''}
           </div>
         </div>
@@ -152,8 +179,8 @@ function buildModelCardHtml(m: ModelDescriptor): string {
 // Обработчики выбора директории модели (кнопка 📁) + отслеживание изменений путей.
 function attachPathPickHandlers(container: HTMLElement): void {
   container.querySelectorAll<HTMLElement>('.model-path-pick').forEach(btn => {
-    btn.addEventListener('click', async () => {
-      const input = btn.parentElement?.querySelector<HTMLInputElement>('.model-path-input');
+    btn.addEventListener(EVENT_CLICK, async () => {
+      const input = btn.parentElement?.querySelector<HTMLInputElement>(SEL_PATH_INPUT);
       if (!input) return;
       const baseInput = document.getElementById('s-models-base-dir') as HTMLInputElement | null;
       const currentPath = input.value || baseInput?.value || '';
@@ -169,15 +196,15 @@ function attachPathPickHandlers(container: HTMLElement): void {
     });
   });
   // Отслеживание изменений в путях карточек
-  container.querySelectorAll<HTMLInputElement>('.model-path-input').forEach(input => {
+  container.querySelectorAll<HTMLInputElement>(SEL_PATH_INPUT).forEach(input => {
     input.addEventListener('input', () => onChangeCallback?.());
   });
 }
 
 // Обработчики кнопок «Скачать».
 function attachDownloadHandlers(container: HTMLElement): void {
-  container.querySelectorAll<HTMLButtonElement>('.model-download-btn').forEach(btn => {
-    btn.addEventListener('click', async () => {
+  container.querySelectorAll<HTMLButtonElement>(SEL_DOWNLOAD_BTN).forEach(btn => {
+    btn.addEventListener(EVENT_CLICK, async () => {
       const modelId = btn.dataset.id || '';
       const url = btn.dataset.url || '';
       const filename = btn.dataset.filename || '';
@@ -185,7 +212,7 @@ function attachDownloadHandlers(container: HTMLElement): void {
 
       // Определяем директорию скачивания из пути в карточке
       const card = btn.closest('.model-card');
-      const pathInput = card?.querySelector<HTMLInputElement>('.model-path-input');
+      const pathInput = card?.querySelector<HTMLInputElement>(SEL_PATH_INPUT);
       const baseInput = document.getElementById('s-models-base-dir') as HTMLInputElement | null;
       let destDir = pathInput ? pathInput.value : '';
       if (!destDir) destDir = (baseInput?.value || '') + '/' + filename;
@@ -195,8 +222,8 @@ function attachDownloadHandlers(container: HTMLElement): void {
       }
 
       btn.disabled = true;
-      btn.textContent = i18n.t('model.downloading');
-      btn.dataset.i18n = 'model.downloading';
+      btn.textContent = i18n.t(I18N_DOWNLOADING);
+      btn.dataset.i18n = I18N_DOWNLOADING;
       const progress = card?.querySelector<HTMLElement>('.model-progress');
       if (progress) progress.style.display = 'flex';
 
@@ -204,8 +231,8 @@ function attachDownloadHandlers(container: HTMLElement): void {
         await downloadModel(modelId, url, destDir);
       } catch (e) {
         btn.disabled = false;
-        btn.textContent = i18n.t('model.download');
-        btn.dataset.i18n = 'model.download';
+        btn.textContent = i18n.t(I18N_DOWNLOAD);
+        btn.dataset.i18n = I18N_DOWNLOAD;
         if (progress) progress.style.display = 'none';
         alert(i18n.t('model.download_error') + ': ' + e);
       }
@@ -218,7 +245,7 @@ function attachDownloadHandlers(container: HTMLElement): void {
 // но статус в карточке обновится на «Не найдена», и UI предложит скачать заново.
 function attachDeleteHandlers(container: HTMLElement): void {
   container.querySelectorAll<HTMLButtonElement>('.model-delete-btn').forEach(btn => {
-    btn.addEventListener('click', async () => {
+    btn.addEventListener(EVENT_CLICK, async () => {
       const modelId = btn.dataset.id || '';
       const path = btn.dataset.path || '';
       const name = btn.dataset.name || '';
@@ -231,7 +258,7 @@ function attachDeleteHandlers(container: HTMLElement): void {
       btn.disabled = true;
       try {
         await deleteModel(modelId, path);
-        showToast(i18n.t('model.deleted'), 'success', 1500);
+        showToast(i18n.t('model.deleted'), 'success', TOAST_MS_SHORT);
         // Backend очистил config-путь если он совпадал с удалённым → переподтянем
         // originalConfig и dropdown'ы (иначе fallback в getModelPathFromCard
         // вернёт старый путь и save восстановит). Полный loadSettings также
@@ -239,7 +266,7 @@ function attachDeleteHandlers(container: HTMLElement): void {
         if (reloadSettingsCallback) await reloadSettingsCallback();
       } catch (e) {
         btn.disabled = false;
-        showToast(i18n.t('model.delete_error') + ': ' + e, 'error', 3000);
+        showToast(i18n.t('model.delete_error') + ': ' + e, 'error', TOAST_MS_DEFAULT);
       }
     });
   });
@@ -283,14 +310,7 @@ export function getModelPathFromCard(ttype: string): string {
   const input = document.querySelector<HTMLInputElement>(`.model-path-input[data-type="${ttype}"]`);
   const fromCard = input ? input.value.trim() : '';
   if (fromCard) return fromCard;
-  const fieldByType: Record<string, keyof NonNullable<ReturnType<typeof settingsState.getOriginal>>> = {
-    vosk: 'model_path',
-    whisper: 'whisper_model_path',
-    gigaam: 'gigaam_model_path',
-    'gigaam-rnnt': 'gigaam_rnnt_model_path',
-    qwen3asr: 'qwen3asr_model_path',
-  };
-  const field = fieldByType[ttype];
+  const field = modelPathFieldFor(ttype);
   const orig = settingsState.getOriginal();
   return (orig && field && (orig[field] as string)) || '';
 }

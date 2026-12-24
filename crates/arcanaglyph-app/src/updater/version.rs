@@ -2,6 +2,12 @@
 //
 // Разбор и сравнение версий релизов (SemVer major.minor.patch).
 
+/// Версия текущего приложения. Читается через `env!(CARGO_PKG_VERSION)` именно
+/// крейта `arcanaglyph-app` (а не core): в `.deb` / AppImage фигурирует версия app
+/// (`tauri.conf.json` синхронизируется с `app/Cargo.toml`), у core своя версия,
+/// и она может разойтись.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Парсер git tag в `(major, minor, patch)`. Pre-release / build suffixes
 /// (`-rc1`, `+build.5`) возвращают None — мы не показываем пользователю
 /// нестабильные релизы.
@@ -17,6 +23,9 @@ pub fn parse_release_tag(tag: &str) -> Option<(u32, u32, u32)> {
     Some((parts[0].parse().ok()?, parts[1].parse().ok()?, parts[2].parse().ok()?))
 }
 
+/// `latest` новее `current` по SemVer major.minor.patch. Если хотя бы один тег
+/// не разбирается (`parse_release_tag` → None: pre-release, build-суффикс,
+/// мусор) — false, нестабильные релизы пользователю не предлагаем.
 pub fn is_newer(latest: &str, current: &str) -> bool {
     match (parse_release_tag(latest), parse_release_tag(current)) {
         (Some(l), Some(c)) => l > c,

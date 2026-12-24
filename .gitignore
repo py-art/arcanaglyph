@@ -33,3 +33,8 @@ NOTE.md
 !.claude/
 .claude/*
 !.claude/commands/
+
+# AGENTS.md игнорится глобально (~/.config/git/ignore), но в этом репо он нужен
+# команде: агентские правила проекта. В публичный GitHub-mirror не уходит —
+# вырезается job'ом mirror-to-github.
+!AGENTS.md

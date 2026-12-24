@@ -4,7 +4,7 @@ use crate::error::ArcanaError;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Движок транскрибации.
 ///
@@ -31,6 +31,14 @@ pub enum TranscriberType {
 }
 
 impl TranscriberType {
+    /// Строковые id движков (UI / persistence) — единый источник для `as_str`
+    /// и `from_id`, чтобы прямой и обратный маппинг не разъезжались.
+    const VOSK_ID: &str = "vosk";
+    const WHISPER_ID: &str = "whisper";
+    const GIGAAM_ID: &str = "gigaam";
+    const GIGAAM_RNNT_ID: &str = "gigaam-rnnt";
+    const QWEN3ASR_ID: &str = "qwen3asr";
+
     /// Включён ли этот движок в текущую сборку через cargo feature.
     /// GigaAM считается включённым при ЛЮБОМ из двух ort-backend'ов (`gigaam` с
     /// download-binaries или `gigaam-system-ort` с load-dynamic) — различие в способе
@@ -63,22 +71,22 @@ impl TranscriberType {
     /// Строковое представление для UI / persistence.
     pub const fn as_str(&self) -> &'static str {
         match self {
-            Self::Vosk => "vosk",
-            Self::Whisper => "whisper",
-            Self::GigaAm => "gigaam",
-            Self::GigaAmRnnt => "gigaam-rnnt",
-            Self::Qwen3Asr => "qwen3asr",
+            Self::Vosk => Self::VOSK_ID,
+            Self::Whisper => Self::WHISPER_ID,
+            Self::GigaAm => Self::GIGAAM_ID,
+            Self::GigaAmRnnt => Self::GIGAAM_RNNT_ID,
+            Self::Qwen3Asr => Self::QWEN3ASR_ID,
         }
     }
 
     /// Парсинг строкового id (обратное к `as_str`) в тип. Неизвестное → None.
     pub fn from_id(s: &str) -> Option<Self> {
         match s {
-            "vosk" => Some(Self::Vosk),
-            "whisper" => Some(Self::Whisper),
-            "gigaam" => Some(Self::GigaAm),
-            "gigaam-rnnt" => Some(Self::GigaAmRnnt),
-            "qwen3asr" => Some(Self::Qwen3Asr),
+            Self::VOSK_ID => Some(Self::Vosk),
+            Self::WHISPER_ID => Some(Self::Whisper),
+            Self::GIGAAM_ID => Some(Self::GigaAm),
+            Self::GIGAAM_RNNT_ID => Some(Self::GigaAmRnnt),
+            Self::QWEN3ASR_ID => Some(Self::Qwen3Asr),
             _ => None,
         }
     }
@@ -204,20 +212,26 @@ const QWEN3ASR_MODEL_DIR: &str = "qwen3-asr-0.6b";
 const GIGAAM_CTC_MODEL_DIR: &str = "gigaam-v3-e2e-ctc";
 const GIGAAM_RNNT_MODEL_DIR: &str = "gigaam-v3-e2e-rnnt";
 
+/// Путь к элементу модели в базовой директории моделей: единая точка сборки
+/// для всех `default_*_model_path()`, чтобы база (с fallback) резолвилась одинаково.
+fn default_model_path(segment: &str) -> PathBuf {
+    default_models_dir().join(segment)
+}
+
 fn default_whisper_model_path() -> PathBuf {
-    default_models_dir().join(WHISPER_MODEL_FILE)
+    default_model_path(WHISPER_MODEL_FILE)
 }
 
 fn default_qwen3asr_model_path() -> PathBuf {
-    default_models_dir().join(QWEN3ASR_MODEL_DIR)
+    default_model_path(QWEN3ASR_MODEL_DIR)
 }
 
 fn default_gigaam_model_path() -> PathBuf {
-    default_models_dir().join(GIGAAM_CTC_MODEL_DIR)
+    default_model_path(GIGAAM_CTC_MODEL_DIR)
 }
 
 fn default_gigaam_rnnt_model_path() -> PathBuf {
-    default_models_dir().join(GIGAAM_RNNT_MODEL_DIR)
+    default_model_path(GIGAAM_RNNT_MODEL_DIR)
 }
 
 fn default_true() -> bool {
@@ -261,19 +275,43 @@ fn default_widget_position() -> String {
 /// (`app_setup::build_recording_widget`) и расчёт его позиции (`widget_position_xy`) —
 /// значения ОБЯЗАНЫ совпадать, иначе позиция разъедется с реальным окном.
 pub const WIDGET_WIDTH: f64 = 220.0;
+/// Высота окна виджета записи, логические пиксели (парная к `WIDGET_WIDTH`,
+/// общий комментарий выше).
 pub const WIDGET_HEIGHT: f64 = 40.0;
 
-/// Вычисляет (x, y) позиции виджета записи на экране по логическому имени.
+/// Параметры расчёта позиции виджета записи на экране.
 ///
-/// `screen_w`/`screen_h` и `widget_w`/`widget_h` — в логических пикселях
-/// (т.е. уже поделены на scale_factor). MARGIN/TOP_OFFSET/BOTTOM_OFFSET подобраны
-/// эмпирически: 24px от боковых краёв (визуально не «впритык»), 48px от верха
-/// (учитывает GNOME top-bar), 60px от низа (учитывает GNOME-Shell dock / taskbar).
-/// Любое невалидное значение `pos` → fallback на bottom-center.
-pub fn widget_position_xy(pos: &str, screen_w: f64, screen_h: f64, widget_w: f64, widget_h: f64) -> (f64, f64) {
+/// Все размеры — в логических пикселях (т.е. уже поделены на scale_factor).
+pub struct WidgetPosition<'a> {
+    /// Логическое имя позиции: `"top-left"`, `"middle-center"`, `"bottom-right"` и т.п.
+    /// Любое невалидное значение → fallback на bottom-center.
+    pub pos: &'a str,
+    /// Ширина экрана, логические пиксели.
+    pub screen_w: f64,
+    /// Высота экрана, логические пиксели.
+    pub screen_h: f64,
+    /// Ширина окна виджета, логические пиксели.
+    pub widget_w: f64,
+    /// Высота окна виджета, логические пиксели.
+    pub widget_h: f64,
+}
+
+/// Вычисляет (x, y) позиции виджета записи на экране по [`WidgetPosition`].
+///
+/// MARGIN/TOP_OFFSET/BOTTOM_OFFSET подобраны эмпирически: 24px от боковых краёв
+/// (визуально не «впритык»), 48px от верха (учитывает GNOME top-bar), 60px от низа
+/// (учитывает GNOME-Shell dock / taskbar).
+pub fn widget_position_xy(request: WidgetPosition<'_>) -> (f64, f64) {
     const MARGIN: f64 = 24.0;
     const TOP_OFFSET: f64 = 48.0;
     const BOTTOM_OFFSET: f64 = 60.0;
+    let WidgetPosition {
+        pos,
+        screen_w,
+        screen_h,
+        widget_w,
+        widget_h,
+    } = request;
     let x_left = MARGIN;
     let x_center = (screen_w - widget_w) / 2.0;
     let x_right = screen_w - widget_w - MARGIN;
@@ -364,29 +402,36 @@ impl CoreConfig {
         ProjectDirs::from("com", "arcanaglyph", "ArcanaGlyph")
     }
 
+    /// Базовый каталог `ProjectDirs` → путь внутри него. Единая сборка для всех
+    /// путей приложения: база (`config`/`cache`/`data`) и сегмент задаются здесь,
+    /// а не повторяются в каждом `pub fn`.
+    fn project_path(base: fn(&ProjectDirs) -> &Path, segment: &str) -> Option<PathBuf> {
+        Self::project_dirs().map(|dirs| base(&dirs).join(segment))
+    }
+
     /// Путь к конфигурационному файлу (legacy): ~/.config/arcanaglyph/config.toml
     pub fn config_path() -> Option<PathBuf> {
-        Self::project_dirs().map(|dirs| dirs.config_dir().join("config.toml"))
+        Self::project_path(ProjectDirs::config_dir, "config.toml")
     }
 
     /// Путь к базе данных истории: ~/.config/arcanaglyph/history.db
     pub fn history_db_path() -> Option<PathBuf> {
-        Self::project_dirs().map(|dirs| dirs.config_dir().join("history.db"))
+        Self::project_path(ProjectDirs::config_dir, "history.db")
     }
 
     /// Директория кэша аудио: ~/.cache/arcanaglyph/audio/
     pub fn audio_cache_dir() -> Option<PathBuf> {
-        Self::project_dirs().map(|dirs| dirs.cache_dir().join("audio"))
+        Self::project_path(ProjectDirs::cache_dir, "audio")
     }
 
     /// Директория моделей: ~/.local/share/arcanaglyph/models/
     pub fn models_dir() -> Option<PathBuf> {
-        Self::project_dirs().map(|dirs| dirs.data_dir().join("models"))
+        Self::project_path(ProjectDirs::data_dir, "models")
     }
 
     /// Директория скриптов: ~/.config/arcanaglyph/scripts/
     pub fn scripts_dir() -> Option<PathBuf> {
-        Self::project_dirs().map(|dirs| dirs.config_dir().join("scripts"))
+        Self::project_path(ProjectDirs::config_dir, "scripts")
     }
 
     /// Путь к Unix-сокету IPC-триггера (Linux): ~/.config/arcanaglyph/trigger.sock
@@ -395,7 +440,7 @@ impl CoreConfig {
     /// UDP :9002 + bash-скрипты ag-trigger/ag-pause с зависимостью от `nc`.
     #[cfg(target_os = "linux")]
     pub fn trigger_socket_path() -> Option<PathBuf> {
-        Self::project_dirs().map(|dirs| dirs.config_dir().join("trigger.sock"))
+        Self::project_path(ProjectDirs::config_dir, "trigger.sock")
     }
 
     /// Директория логов: на Linux `~/.cache/arcanaglyph/logs/`, на Windows
@@ -404,12 +449,12 @@ impl CoreConfig {
     /// поэтому stdout-логи теряются — единственный способ получить диагностику
     /// от пользователя без dev-окружения — писать их в файл.
     pub fn logs_dir() -> Option<PathBuf> {
-        Self::project_dirs().map(|dirs| dirs.cache_dir().join("logs"))
+        Self::project_path(ProjectDirs::cache_dir, "logs")
     }
 
     /// Имя файла модели для произвольного типа транскрайбера. Единый источник
     /// маппинга `TranscriberType → имя модели`: раньше этот `match` дублировался
-    /// в `engine.rs` (preload_model / update_config / create_transcriber).
+    /// в `engine/mod.rs` (preload_model / update_config / build_pooled_transcriber).
     pub fn model_name_for(&self, t_type: &TranscriberType) -> String {
         let path = match t_type {
             TranscriberType::Vosk => &self.model_path,
@@ -455,31 +500,39 @@ impl CoreConfig {
         }
 
         // Нет настроек в БД — пробуем импортировать из config.toml
-        let config = if let Some(config_path) = Self::config_path() {
-            if config_path.exists() {
-                let content = std::fs::read_to_string(&config_path).map_err(|e| {
-                    ArcanaError::Config(format!("Не удалось прочитать {}: {}", config_path.display(), e))
-                })?;
-                let config: CoreConfig = toml::from_str(&content)
-                    .map_err(|e| ArcanaError::Config(format!("Ошибка парсинга config.toml: {}", e)))?;
-
-                tracing::info!("Импорт настроек из config.toml");
-                let _ = std::fs::remove_file(&config_path);
-                tracing::info!("config.toml удалён после импорта в БД");
-
-                config
-            } else {
-                Self::default_gigaam_rnnt()
-            }
-        } else {
-            Self::default_gigaam_rnnt()
-        };
+        let config = Self::import_legacy_toml()?.unwrap_or_else(Self::default_gigaam_rnnt);
 
         // Сохраняем в БД
         config.save()?;
         tracing::info!("Конфигурация сохранена в БД");
 
         Ok(config)
+    }
+
+    /// Импортирует конфиг из legacy config.toml, если файл существует, и удаляет его после импорта.
+    ///
+    /// Возвращает `None`, если путь к конфигу не определился или файла нет.
+    fn import_legacy_toml() -> Result<Option<Self>, ArcanaError> {
+        let Some(config_path) = Self::config_path() else {
+            return Ok(None);
+        };
+        if !config_path.exists() {
+            return Ok(None);
+        }
+
+        let content = std::fs::read_to_string(&config_path)
+            .map_err(|e| ArcanaError::Config(format!("Не удалось прочитать {}: {}", config_path.display(), e)))?;
+        let config: CoreConfig =
+            toml::from_str(&content).map_err(|e| ArcanaError::Config(format!("Ошибка парсинга config.toml: {}", e)))?;
+
+        tracing::info!("Импорт настроек из config.toml");
+        if let Err(e) = std::fs::remove_file(&config_path) {
+            tracing::warn!("Не удалось удалить {} после импорта: {}", config_path.display(), e);
+        } else {
+            tracing::info!("config.toml удалён после импорта в БД");
+        }
+
+        Ok(Some(config))
     }
 
     /// Сохраняет конфигурацию в SQLite БД
@@ -719,6 +772,16 @@ auto_type = false
     fn test_widget_position_xy_corners_and_center() {
         // Экран 1000×800, виджет 100×40. MARGIN=24, TOP=48, BOTTOM=60.
         let (sw, sh, ww, wh) = (1000.0, 800.0, 100.0, 40.0);
+        // Позиция виджета при фиксированной геометрии экрана и виджета.
+        let at = |pos: &str| {
+            widget_position_xy(WidgetPosition {
+                pos,
+                screen_w: sw,
+                screen_h: sh,
+                widget_w: ww,
+                widget_h: wh,
+            })
+        };
         let x_left = 24.0;
         let x_center = (sw - ww) / 2.0; // 450
         let x_right = sw - ww - 24.0; // 876
@@ -726,25 +789,34 @@ auto_type = false
         let y_mid = (sh - wh) / 2.0; // 380
         let y_bot = sh - wh - 60.0; // 700
 
-        assert_eq!(widget_position_xy("top-left", sw, sh, ww, wh), (x_left, y_top));
-        assert_eq!(widget_position_xy("top-center", sw, sh, ww, wh), (x_center, y_top));
-        assert_eq!(widget_position_xy("top-right", sw, sh, ww, wh), (x_right, y_top));
-        assert_eq!(widget_position_xy("middle-left", sw, sh, ww, wh), (x_left, y_mid));
-        assert_eq!(widget_position_xy("middle-center", sw, sh, ww, wh), (x_center, y_mid));
-        assert_eq!(widget_position_xy("middle-right", sw, sh, ww, wh), (x_right, y_mid));
-        assert_eq!(widget_position_xy("bottom-left", sw, sh, ww, wh), (x_left, y_bot));
-        assert_eq!(widget_position_xy("bottom-right", sw, sh, ww, wh), (x_right, y_bot));
+        assert_eq!(at("top-left"), (x_left, y_top));
+        assert_eq!(at("top-center"), (x_center, y_top));
+        assert_eq!(at("top-right"), (x_right, y_top));
+        assert_eq!(at("middle-left"), (x_left, y_mid));
+        assert_eq!(at("middle-center"), (x_center, y_mid));
+        assert_eq!(at("middle-right"), (x_right, y_mid));
+        assert_eq!(at("bottom-left"), (x_left, y_bot));
+        assert_eq!(at("bottom-right"), (x_right, y_bot));
         // bottom-center — явный валидный кейс.
-        assert_eq!(widget_position_xy("bottom-center", sw, sh, ww, wh), (x_center, y_bot));
+        assert_eq!(at("bottom-center"), (x_center, y_bot));
     }
 
     #[test]
     fn test_widget_position_xy_invalid_falls_back_to_bottom_center() {
         // Любое невалидное имя позиции → bottom-center (дефолт CoreConfig).
         let (sw, sh, ww, wh) = (1920.0, 1080.0, 200.0, 60.0);
+        let at = |pos: &str| {
+            widget_position_xy(WidgetPosition {
+                pos,
+                screen_w: sw,
+                screen_h: sh,
+                widget_w: ww,
+                widget_h: wh,
+            })
+        };
         let expected = ((sw - ww) / 2.0, sh - wh - 60.0);
-        assert_eq!(widget_position_xy("", sw, sh, ww, wh), expected);
-        assert_eq!(widget_position_xy("garbage", sw, sh, ww, wh), expected);
-        assert_eq!(widget_position_xy("CENTER", sw, sh, ww, wh), expected);
+        assert_eq!(at(""), expected);
+        assert_eq!(at("garbage"), expected);
+        assert_eq!(at("CENTER"), expected);
     }
 }

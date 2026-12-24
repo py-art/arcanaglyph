@@ -14,6 +14,17 @@ const HOP_LENGTH: usize = 160;
 const WIN_LENGTH: usize = 320;
 const N_MELS: usize = 64;
 
+/// Нижняя граница power-спектра перед логарифмом (защита от log(0)).
+const LOG_MEL_MIN: f32 = 1e-9;
+/// Верхняя граница power-спектра перед логарифмом (защита от переполнения).
+const LOG_MEL_MAX: f32 = 1e9;
+/// Коэффициент HTK mel-шкалы: mel = 2595 * log10(1 + hz / 700).
+const HTK_MEL_SCALE: f32 = 2595.0;
+/// Опорная частота HTK mel-шкалы, Гц.
+const HTK_MEL_HZ_OFFSET: f32 = 700.0;
+/// Основание логарифма HTK mel-шкалы (обратное преобразование — 10^).
+const HTK_MEL_LOG_BASE: f32 = 10.0;
+
 /// Вычисляет log-mel спектрограмму для GigaAM v3.
 /// Вход: f32 сэмплы при 16kHz. Выход: [1, 64, T_frames].
 pub fn compute_mel_spectrogram(samples: &[f32]) -> Array3<f32> {
@@ -39,7 +50,7 @@ pub fn compute_mel_spectrogram(samples: &[f32]) -> Array3<f32> {
     let mut mel_spec = filterbank.dot(&power_spec);
 
     // log(clamp(x, 1e-9, 1e9)) поэлементно.
-    mel_spec.mapv_inplace(|x| x.clamp(1e-9, 1e9).ln());
+    mel_spec.mapv_inplace(|x| x.clamp(LOG_MEL_MIN, LOG_MEL_MAX).ln());
 
     mel_spec.insert_axis(ndarray::Axis(0))
 }
@@ -106,26 +117,28 @@ fn mel_filterbank() -> Array2<f32> {
 
 /// Hz → mel (HTK формула)
 fn hz_to_mel(hz: f32) -> f32 {
-    2595.0 * (1.0 + hz / 700.0).log10()
+    HTK_MEL_SCALE * (1.0 + hz / HTK_MEL_HZ_OFFSET).log10()
 }
 
 /// mel → Hz (HTK формула)
 fn mel_to_hz(mel: f32) -> f32 {
-    700.0 * (10.0f32.powf(mel / 2595.0) - 1.0)
+    HTK_MEL_HZ_OFFSET * (HTK_MEL_LOG_BASE.powf(mel / HTK_MEL_SCALE) - 1.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use crate::dsp::test_fixtures::{
+        assert_filterbank_shape_and_non_negative, assert_hz_mel_roundtrip, silence_1s_16k,
+    };
+
     // Тест окна Ханна переехал в crate::dsp (источник истины hann_window).
 
     #[test]
     fn test_mel_filterbank_shape() {
         let fb = mel_filterbank();
-        assert_eq!(fb.shape(), &[64, 161]);
-        // Все значения >= 0
-        assert!(fb.iter().all(|&v| v >= 0.0));
+        assert_filterbank_shape_and_non_negative(&fb, [64, 161]);
         // Каждый фильтр имеет хотя бы один ненулевой элемент
         for mel in 0..64 {
             let row_sum: f32 = fb.row(mel).iter().sum();
@@ -135,16 +148,13 @@ mod tests {
 
     #[test]
     fn test_hz_mel_roundtrip() {
-        for &hz in &[0.0, 440.0, 1000.0, 4000.0, 8000.0] {
-            let restored = mel_to_hz(hz_to_mel(hz));
-            assert!((hz - restored).abs() < 0.01, "hz={} restored={}", hz, restored);
-        }
+        assert_hz_mel_roundtrip(hz_to_mel, mel_to_hz, &[0.0, 440.0, 1000.0, 4000.0, 8000.0], 0.01);
     }
 
     #[test]
     fn test_mel_spectrogram_output_shape() {
-        // 1 секунда аудио при 16kHz = 16000 сэмплов
-        let samples = vec![0.0f32; 16000];
+        // 1 секунда аудио при 16kHz = 16000 сэмплов (общая фикстура dsp::test_fixtures)
+        let samples = silence_1s_16k();
         let spec = compute_mel_spectrogram(&samples);
         // T_frames = (16000 - 320) / 160 + 1 = 99
         assert_eq!(spec.shape(), &[1, 64, 99]);

@@ -6,16 +6,14 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-#[cfg(feature = "cuda")]
-use ort::execution_providers::CUDAExecutionProvider;
 use ort::session::Session;
-use ort::session::builder::GraphOptimizationLevel;
 use ort::value::TensorRef;
 
 use crate::error::ArcanaError;
-use crate::transcriber::Transcriber;
+use crate::transcriber::api::Transcriber;
+use crate::transcriber::ort_session;
 
-use super::mel;
+use super::{mel, session_opt_level};
 
 /// Транскрайбер на основе GigaAM v3 (SberDevices, ONNX Runtime)
 pub struct GigaAmTranscriber {
@@ -45,36 +43,12 @@ impl GigaAmTranscriber {
 
         tracing::info!("Загрузка GigaAM v3 из: {:?}", model_dir);
 
-        let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-
-        #[allow(unused_mut)]
-        let mut builder = Session::builder()
-            .map_err(|e| ArcanaError::ModelLoad(format!("Ошибка создания ONNX Session builder: {}", e)))?;
+        let n_threads = ort_session::default_threads();
 
         #[cfg(feature = "cuda")]
-        {
-            builder = builder
-                .with_execution_providers([CUDAExecutionProvider::default().build()])
-                .map_err(|e| ArcanaError::ModelLoad(format!("Ошибка настройки CUDA EP: {}", e)))?;
-            tracing::info!("CUDA ExecutionProvider запрошен для GigaAM");
-        }
+        tracing::info!("CUDA ExecutionProvider запрошен для GigaAM");
 
-        // Уровень graph optimization выбираем по backend:
-        // - `gigaam` (Microsoft pre-built ORT, AVX): Level3 — full optimization, быстро.
-        // - `gigaam-system-ort` (локально собранный ORT, без AVX): Disable — на slow CPU
-        //   оптимизация даёт малый выигрыш, и модель уже квантизована (INT8).
-        #[cfg(feature = "gigaam-system-ort")]
-        let opt_level = GraphOptimizationLevel::Disable;
-        #[cfg(all(feature = "gigaam", not(feature = "gigaam-system-ort")))]
-        let opt_level = GraphOptimizationLevel::Level3;
-
-        let session = builder
-            .with_optimization_level(opt_level)
-            .map_err(|e| ArcanaError::ModelLoad(format!("Ошибка установки уровня оптимизации: {}", e)))?
-            .with_intra_threads(n_threads)
-            .map_err(|e| ArcanaError::ModelLoad(format!("Ошибка установки потоков: {}", e)))?
-            .commit_from_file(&onnx_path)
-            .map_err(|e| ArcanaError::ModelLoad(format!("Не удалось загрузить ONNX-модель: {}", e)))?;
+        let session = ort_session::build_session(&onnx_path, session_opt_level(), n_threads)?;
 
         let vocab_content = std::fs::read_to_string(&vocab_path)
             .map_err(|e| ArcanaError::ModelLoad(format!("Не удалось прочитать словарь: {}", e)))?;
@@ -116,10 +90,7 @@ impl Transcriber for GigaAmTranscriber {
         let length_tensor = TensorRef::from_array_view(length.view())
             .map_err(|e| ArcanaError::Recognizer(format!("Ошибка создания length тензора: {}", e)))?;
 
-        let mut session = self
-            .session
-            .lock()
-            .map_err(|e| ArcanaError::Internal(format!("Mutex отравлен: {}", e)))?;
+        let mut session = self.session.lock().map_err(super::mutex_poisoned)?;
 
         let outputs = session
             .run(ort::inputs![
@@ -146,7 +117,10 @@ impl Transcriber for GigaAmTranscriber {
 /// logits_data — плоский массив [T_out * vocab_size], row-major.
 fn ctc_greedy_decode(logits_data: &[f32], t_out: usize, vocab_size: usize, vocab: &[String]) -> String {
     // blank = токен "<blk>" (обычно последний в словаре, индекс 256)
-    let blank_id = vocab.iter().position(|t| t == "<blk>").unwrap_or(vocab.len() - 1);
+    let blank_id = vocab
+        .iter()
+        .position(|t| t == super::BLANK_TOKEN)
+        .unwrap_or(vocab.len() - 1);
     let mut token_ids = Vec::new();
     let mut prev_tok = blank_id;
 
@@ -154,7 +128,7 @@ fn ctc_greedy_decode(logits_data: &[f32], t_out: usize, vocab_size: usize, vocab
         let frame = &logits_data[t * vocab_size..(t + 1) * vocab_size];
 
         // argmax по кадру; пустой/вырожденный кадр → blank
-        let tok = crate::decode::argmax_index(frame).unwrap_or(blank_id);
+        let tok = crate::dsp::argmax_index(frame).unwrap_or(blank_id);
 
         if tok != blank_id && (tok != prev_tok || prev_tok == blank_id) {
             token_ids.push(tok);
@@ -168,7 +142,7 @@ fn ctc_greedy_decode(logits_data: &[f32], t_out: usize, vocab_size: usize, vocab
         if id < vocab.len() {
             let token = &vocab[id];
             // Пропускаем служебные токены
-            if token == "<blk>" || token == "<unk>" {
+            if token == super::BLANK_TOKEN || token == super::UNK_TOKEN {
                 continue;
             }
             text.push_str(token);

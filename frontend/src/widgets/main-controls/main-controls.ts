@@ -24,11 +24,46 @@ import { t } from '../../shared/lib/i18n';
 import { showToast } from '../../shared/ui/toast';
 import { updateModelBadge } from '../model-badge/model-badge';
 
+// CSS-классы, которыми управляет виджет.
+const CLASS_RECORDING = 'recording';
+const CLASS_ACTIVE = 'active';
+const CLASS_VISIBLE = 'visible';
+const CLASS_ERROR = 'error';
+const CLASS_TRANSCRIBING = 'transcribing';
+const CLASS_COPIED = 'copied';
+const CLASS_RESUME = 'resume';
+
+// i18n-ключи, которые служат и текстом, и значением dataset-маркера.
+const I18N_STATUS_READY = 'status.ready';
+const I18N_STATUS_RECORDING = 'status.recording';
+const I18N_STATUS_TRANSCRIBING = 'status.transcribing';
+const I18N_STATUS_PAUSED = 'status.paused';
+const I18N_STATUS_LOADING_MODEL = 'status.loading_model';
+const I18N_MIC_RESUME = 'mic.resume';
+const I18N_MIC_PAUSE = 'mic.pause';
+
+// Единицы времени и интервалы таймеров (мс).
+const MS_PER_SECOND = 1000;
+const SECONDS_PER_MINUTE = 60;
+const MS_PER_CENTISECOND = 10;
+const TIMER_TICK_MS = 70;
+const LEVEL_POLL_MS = 100;
+const COPIED_FEEDBACK_MS = 1500;
+const TOAST_ERROR_MS = 5000;
+const MODEL_POLL_MS = 200;
+const WATCHDOG_INTERVAL_MS = 1500;
+
+// DOM-событие клика повторяется на каждой кнопке виджета.
+const EVENT_CLICK = 'click';
+
+// Нулевая ширина level-meter.
+const LEVEL_ZERO_WIDTH = '0%';
+
 function fmt(ms: number): string {
-  const totalSec = Math.floor(ms / 1000);
-  const m = Math.floor(totalSec / 60);
-  const s = totalSec % 60;
-  const cs = Math.floor((ms % 1000) / 10);
+  const totalSec = Math.floor(ms / MS_PER_SECOND);
+  const m = Math.floor(totalSec / SECONDS_PER_MINUTE);
+  const s = totalSec % SECONDS_PER_MINUTE;
+  const cs = Math.floor((ms % MS_PER_SECOND) / MS_PER_CENTISECOND);
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
 }
 
@@ -74,6 +109,32 @@ function queryRefs(): Refs {
   };
 }
 
+// Статус всегда меняется триадой: текст, dataset-маркер для i18n и CSS-класс.
+// Сеттер держит их синхронными, чтобы обработчики не расходились между собой.
+function setStatus(refs: Refs, key: string, className = ''): void {
+  refs.statusEl.textContent = t(key);
+  refs.statusEl.dataset.i18n = key;
+  refs.statusEl.className = className;
+}
+
+// Остановка таймера записи и level-поллинга + обнуление индикатора уровня:
+// один и тот же блок нужен в idle-сбросе, на паузе и при транскрибации.
+function stopLevelTimers(refs: Refs, s: State): void {
+  if (s.timerId) clearInterval(s.timerId);
+  if (s.levelId) clearInterval(s.levelId);
+  refs.levelFill.style.width = LEVEL_ZERO_WIDTH;
+}
+
+// Классы «идёт запись» включаются и выключаются строго вместе: вход в
+// recording (started) и выход (reset) не должны разъезжаться по набору.
+function setRecordingUi(refs: Refs, on: boolean): void {
+  refs.micBtn.classList.toggle(CLASS_RECORDING, on);
+  refs.micGlow.classList.toggle(CLASS_RECORDING, on);
+  refs.controlsEl.classList.toggle(CLASS_ACTIVE, on);
+  refs.levelBar.classList.toggle(CLASS_ACTIVE, on);
+  refs.timerEl.classList.toggle(CLASS_ACTIVE, on);
+}
+
 // Запуск таймера записи + level-meter с предварительной очисткой. И
 // recording-started, и recording-resumed раньше создавали setInterval БЕЗ
 // clearInterval — при потерянном/сдвоенном событии интервалы накладывались
@@ -84,13 +145,13 @@ function createStartLevelTimers(refs: Refs, s: State): () => void {
     if (s.timerId) clearInterval(s.timerId);
     if (s.levelId) clearInterval(s.levelId);
     s.timerId = setInterval(() => {
-      s.timerMs += 70;
+      s.timerMs += TIMER_TICK_MS;
       refs.timerEl.textContent = fmt(s.timerMs);
-    }, 70);
+    }, TIMER_TICK_MS);
     s.levelId = setInterval(async () => {
       const level = await invoke<number>('get_audio_level');
       refs.levelFill.style.width = level + '%';
-    }, 100);
+    }, LEVEL_POLL_MS);
   };
 }
 
@@ -102,20 +163,12 @@ function createResetToIdle(refs: Refs, s: State): () => void {
     s.transcribing = false;
     void updateModelBadge();
 
-    refs.micBtn.classList.remove('recording');
-    refs.micGlow.classList.remove('recording');
-    refs.statusEl.textContent = t('status.ready');
-    refs.statusEl.dataset.i18n = 'status.ready';
-    refs.statusEl.className = '';
+    setStatus(refs, I18N_STATUS_READY);
 
-    refs.controlsEl.classList.remove('active');
-    refs.controlsEl.classList.remove('transcribing');
-    refs.levelBar.classList.remove('active');
-    refs.timerEl.classList.remove('active');
+    refs.controlsEl.classList.remove(CLASS_TRANSCRIBING);
+    setRecordingUi(refs, false);
 
-    if (s.timerId) clearInterval(s.timerId);
-    if (s.levelId) clearInterval(s.levelId);
-    refs.levelFill.style.width = '0%';
+    stopLevelTimers(refs, s);
   };
 }
 
@@ -123,9 +176,7 @@ function createOnModelReady(refs: Refs, s: State): () => void {
   return () => {
     if (s.modelReady) return;
     s.modelReady = true;
-    refs.statusEl.textContent = t('status.ready');
-    refs.statusEl.dataset.i18n = 'status.ready';
-    refs.statusEl.className = '';
+    setStatus(refs, I18N_STATUS_READY);
     refs.micBtn.style.opacity = '';
     refs.micBtn.style.cursor = 'pointer';
     void updateModelBadge();
@@ -134,20 +185,20 @@ function createOnModelReady(refs: Refs, s: State): () => void {
 
 // === Buttons ===
 function wireButtons(refs: Refs, s: State): void {
-  refs.micBtn.addEventListener('click', () => {
+  refs.micBtn.addEventListener(EVENT_CLICK, () => {
     if (!s.recording && s.modelReady) void invoke('trigger');
   });
   // Замечание: во время транскрибации кнопка скрыта (см. transcribing event).
-  refs.stopBtn.addEventListener('click', () => {
+  refs.stopBtn.addEventListener(EVENT_CLICK, () => {
     if (s.recording && !s.transcribing) void invoke('trigger');
   });
-  refs.pauseBtn.addEventListener('click', () => {
+  refs.pauseBtn.addEventListener(EVENT_CLICK, () => {
     if (s.recording) void invoke('pause');
   });
-  refs.copyBtn.addEventListener('click', async () => {
+  refs.copyBtn.addEventListener(EVENT_CLICK, async () => {
     await navigator.clipboard.writeText(refs.resultEl.textContent ?? '');
-    refs.copyBtn.classList.add('copied');
-    setTimeout(() => refs.copyBtn.classList.remove('copied'), 1500);
+    refs.copyBtn.classList.add(CLASS_COPIED);
+    setTimeout(() => refs.copyBtn.classList.remove(CLASS_COPIED), COPIED_FEEDBACK_MS);
   });
 }
 
@@ -158,8 +209,8 @@ function wireModelLifecycle(refs: Refs, s: State, onModelReady: () => void): voi
   void listen<{ model?: string }>('engine://model-loading', ev => {
     const modelName = ev?.payload?.model || '';
     s.modelReady = false;
-    refs.statusEl.textContent = t('status.loading_model').replace('{model}', modelName);
-    refs.statusEl.dataset.i18n = 'status.loading_model';
+    refs.statusEl.textContent = t(I18N_STATUS_LOADING_MODEL).replace('{model}', modelName);
+    refs.statusEl.dataset.i18n = I18N_STATUS_LOADING_MODEL;
     refs.statusEl.className = '';
     refs.micBtn.style.opacity = '0.4';
     refs.micBtn.style.cursor = 'default';
@@ -171,7 +222,7 @@ function wireModelLifecycle(refs: Refs, s: State, onModelReady: () => void): voi
     const msg = t('toast.engine_fallback')
       .replace('{original}', original)
       .replace('{fallback}', fallback);
-    showToast(msg, 'error', 5000);
+    showToast(msg, CLASS_ERROR, TOAST_ERROR_MS);
   });
 
   void listen<{ percent?: number }>('download://progress', ev => {
@@ -194,7 +245,7 @@ function wireModelLifecycle(refs: Refs, s: State, onModelReady: () => void): voi
           break;
         }
       } catch { /* временный сбой invoke — poll повторит через 200ms */ }
-      await new Promise(r => setTimeout(r, 200));
+      await new Promise(r => setTimeout(r, MODEL_POLL_MS));
     }
   })();
 }
@@ -203,19 +254,12 @@ function wireModelLifecycle(refs: Refs, s: State, onModelReady: () => void): voi
 function wireRecordingEvents(refs: Refs, s: State, startLevelTimers: () => void): void {
   void listen('engine://recording-started', () => {
     s.recording = true;
-    refs.resultWrap.classList.remove('visible');
+    refs.resultWrap.classList.remove(CLASS_VISIBLE);
     refs.resultEl.textContent = '';
-    refs.resultEl.classList.remove('error');
+    refs.resultEl.classList.remove(CLASS_ERROR);
 
-    refs.micBtn.classList.add('recording');
-    refs.micGlow.classList.add('recording');
-    refs.statusEl.textContent = t('status.recording');
-    refs.statusEl.dataset.i18n = 'status.recording';
-    refs.statusEl.className = 'recording';
-
-    refs.controlsEl.classList.add('active');
-    refs.levelBar.classList.add('active');
-    refs.timerEl.classList.add('active');
+    setStatus(refs, I18N_STATUS_RECORDING, CLASS_RECORDING);
+    setRecordingUi(refs, true);
 
     s.timerMs = 0;
     refs.timerEl.textContent = '00:00.00';
@@ -223,28 +267,22 @@ function wireRecordingEvents(refs: Refs, s: State, startLevelTimers: () => void)
   });
 
   void listen('engine://recording-paused', () => {
-    refs.statusEl.textContent = t('status.paused');
-    refs.statusEl.dataset.i18n = 'status.paused';
-    refs.statusEl.className = 'recording';
-    if (s.timerId) clearInterval(s.timerId);
-    if (s.levelId) clearInterval(s.levelId);
-    refs.levelFill.style.width = '0%';
+    setStatus(refs, I18N_STATUS_PAUSED, CLASS_RECORDING);
+    stopLevelTimers(refs, s);
     refs.pauseBtn.innerHTML = '<svg viewBox="0 0 24 24"><polygon points="6,4 20,12 6,20"/></svg>';
-    refs.pauseBtn.classList.add('resume');
-    refs.pauseBtn.title = t('mic.resume');
-    refs.pauseBtn.dataset.i18nTitle = 'mic.resume';
+    refs.pauseBtn.classList.add(CLASS_RESUME);
+    refs.pauseBtn.title = t(I18N_MIC_RESUME);
+    refs.pauseBtn.dataset.i18nTitle = I18N_MIC_RESUME;
   });
 
   void listen('engine://recording-resumed', () => {
-    refs.statusEl.textContent = t('status.recording');
-    refs.statusEl.dataset.i18n = 'status.recording';
-    refs.statusEl.className = 'recording';
+    setStatus(refs, I18N_STATUS_RECORDING, CLASS_RECORDING);
     startLevelTimers();
-    refs.levelBar.classList.add('active');
+    refs.levelBar.classList.add(CLASS_ACTIVE);
     refs.pauseBtn.innerHTML = '<svg viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>';
-    refs.pauseBtn.classList.remove('resume');
-    refs.pauseBtn.title = t('mic.pause');
-    refs.pauseBtn.dataset.i18nTitle = 'mic.pause';
+    refs.pauseBtn.classList.remove(CLASS_RESUME);
+    refs.pauseBtn.title = t(I18N_MIC_PAUSE);
+    refs.pauseBtn.dataset.i18nTitle = I18N_MIC_PAUSE;
   });
 }
 
@@ -252,24 +290,23 @@ function wireRecordingEvents(refs: Refs, s: State, startLevelTimers: () => void)
 function wireTranscriptionEvents(refs: Refs, s: State, resetToIdle: () => void): void {
   void listen('engine://transcribing', async () => {
     s.transcribing = true;
-    refs.statusEl.textContent = t('status.transcribing');
-    refs.statusEl.dataset.i18n = 'status.transcribing';
-    refs.statusEl.className = 'recording';
-    if (s.timerId) clearInterval(s.timerId);
-    if (s.levelId) clearInterval(s.levelId);
-    refs.levelFill.style.width = '0%';
-    refs.levelBar.classList.remove('active');
-    refs.controlsEl.classList.remove('active');
+    setStatus(refs, I18N_STATUS_TRANSCRIBING, CLASS_RECORDING);
+    stopLevelTimers(refs, s);
+    refs.levelBar.classList.remove(CLASS_ACTIVE);
+    refs.controlsEl.classList.remove(CLASS_ACTIVE);
     // Whisper поддерживает cancel — показываем кнопку Стоп.
     try {
       const canCancel = await invoke<boolean>('active_supports_cancel');
-      if (canCancel) refs.controlsEl.classList.add('transcribing');
-    } catch { /* best-effort: не узнали cancel-capability — кнопку «Стоп» просто не показываем */ }
+      if (canCancel) refs.controlsEl.classList.add(CLASS_TRANSCRIBING);
+    } catch (err) {
+      // best-effort: не узнали cancel-capability — кнопку «Стоп» просто не показываем
+      console.warn('active_supports_cancel failed:', err);
+    }
   });
 
   void listen<{ text: string }>('engine://transcription-result', ev => {
     refs.resultEl.textContent = ev.payload.text || t('result.empty');
-    refs.resultWrap.classList.add('visible');
+    refs.resultWrap.classList.add(CLASS_VISIBLE);
     requestAnimationFrame(() => {
       refs.resultEl.classList.toggle(
         'scrollable',
@@ -288,8 +325,8 @@ function wireTranscriptionEvents(refs: Refs, s: State, resetToIdle: () => void):
     // Если есть hint — показываем «<сообщение> — <подсказка>». Два строки в
     // одном result-блоке: основное сообщение + что делать.
     refs.resultEl.textContent = hint ? `${msg} — ${hint}` : msg;
-    refs.resultEl.classList.add('error');
-    refs.resultWrap.classList.add('visible');
+    refs.resultEl.classList.add(CLASS_ERROR);
+    refs.resultWrap.classList.add(CLASS_VISIBLE);
   });
 
   void listen('engine://finished-processing', resetToIdle);
@@ -306,9 +343,14 @@ function startFinishWatchdog(s: State, resetToIdle: () => void): void {
       const stillRecording = await invoke<boolean>('is_recording');
       if (!stillRecording) resetToIdle();
     } catch { /* тик watchdog: ошибка одного опроса не критична, повторим через 1.5с */ }
-  }, 1500);
+  }, WATCHDOG_INTERVAL_MS);
 }
 
+/**
+ * Инициализирует главный блок управления записью: состояние UI, таймеры
+ * уровня и длительности, обработчики кнопок, подписки на события движка и
+ * watchdog рассинхрона. Возвращает `onModelReady` для загрузчика модели.
+ */
 export function mountMainControls(): { onModelReady: () => void } {
   const refs = queryRefs();
 

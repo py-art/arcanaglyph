@@ -43,6 +43,9 @@ pub enum ArcanaError {
     Cancelled,
 }
 
+/// Текст ошибки отмены — единый источник для `from_arcana` и разбора `from_message`.
+const CANCELLED_MESSAGE: &str = "Транскрибация отменена";
+
 /// Сериализуемая ошибка для отправки во frontend через Tauri-events.
 /// Отделена от внутреннего `ArcanaError`, чтобы:
 ///   - frontend получал стабильный JSON-контракт (`{ kind, message, hint? }`),
@@ -176,7 +179,7 @@ impl ApiError {
             },
             ArcanaError::Cancelled => Self {
                 kind: ApiErrorKind::Cancelled,
-                message: "Транскрибация отменена".into(),
+                message: CANCELLED_MESSAGE.into(),
                 hint: None,
             },
         }
@@ -205,7 +208,7 @@ impl ApiError {
         if let Some(rest) = msg.strip_prefix("Ошибка симуляции ввода: ") {
             return Self::from_arcana(&ArcanaError::InputSimulation(rest.into()));
         }
-        if msg == "Транскрибация отменена" {
+        if msg == CANCELLED_MESSAGE {
             return Self::from_arcana(&ArcanaError::Cancelled);
         }
         // Микрофон не захватил речь / общие ошибки от audio::record_and_transcribe —

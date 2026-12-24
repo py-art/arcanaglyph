@@ -9,9 +9,17 @@ use arcanaglyph_core::error::ArcanaError;
 use arcanaglyph_core::history::HistoryDB;
 use serde::{Deserialize, Serialize};
 
-use super::{APP_VERSION, UpdateInfo, is_newer};
+use super::version::{APP_VERSION, is_newer};
 
 const STATE_KEY: &str = "update_state";
+
+/// Информация о доступном обновлении, отдаётся фронту через `app.emit`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateInfo {
+    pub latest_version: String,
+    pub release_url: String,
+    pub published_at: String,
+}
 
 /// Состояние update-checker'а. Хранится в SQLite через `set_setting`.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -35,6 +43,8 @@ pub struct UpdateState {
     pub etag: Option<String>,
 }
 
+/// Текущий Unix timestamp в секундах. Если системные часы стоят раньше
+/// эпохи (или сбились), возвращает 0 — вызывающие трактуют это как «очень давно».
 pub fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -42,12 +52,17 @@ pub fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+/// Читает `UpdateState` из `HistoryDB` (ключ `update_state`).
+/// Записи нет или JSON битый → `UpdateState::default()` (чекер стартует с нуля).
 pub fn read_state(db: &HistoryDB) -> UpdateState {
     db.get_setting(STATE_KEY)
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
 }
 
+/// Сериализует `UpdateState` в JSON и сохраняет в `HistoryDB` под ключом
+/// `update_state`. Ошибка сериализации → `ArcanaError::Internal`, ошибка БД
+/// пробрасывается как есть.
 pub fn write_state(db: &HistoryDB, state: &UpdateState) -> Result<(), ArcanaError> {
     let json =
         serde_json::to_string(state).map_err(|e| ArcanaError::Internal(format!("update_state serialize: {}", e)))?;
@@ -125,6 +140,16 @@ pub fn clear_applying(db: &HistoryDB) -> Result<(), ArcanaError> {
     })
 }
 
+/// Снимает applying-метку с логированием ошибки. Общий помощник для путей,
+/// где сбой очистки служебного флага не должен ронять вызывающий сценарий
+/// (откат неудачной установки, сброс устаревшей метки на старте).
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+pub(crate) fn clear_applying_logged(db: &HistoryDB) {
+    if let Err(e) = clear_applying(db) {
+        tracing::warn!("Не удалось снять applying-метку: {}", e);
+    }
+}
+
 /// Возвращает текущее значение applying_version (None если нет).
 /// Используется фронтом на mount баннера, чтобы восстановить
 /// applying-режим без ожидания emit'а.
@@ -135,6 +160,7 @@ pub fn applying_version(db: &HistoryDB) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arcanaglyph_core::history::test_fixtures::temp_history_db;
 
     /// applying_version блокирует available-баннер: пока сидим в
     /// applying-режиме, фоновый чекер не должен «переключать» UI
@@ -236,17 +262,9 @@ mod tests {
         assert!(pending_info_from_state(&stale).is_none());
     }
 
-    /// Временная HistoryDB под тест (как `temp_db` в core::history).
-    fn temp_history_db(name: &str) -> HistoryDB {
-        let base = std::env::temp_dir().join(format!("arcanaglyph_updater_test_{}_{}", name, std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).expect("create temp dir");
-        HistoryDB::new(&base.join("history.db"), base.join("audio")).expect("history db")
-    }
-
     #[test]
     fn read_state_defaults_when_absent() {
-        let db = temp_history_db("absent");
+        let (db, _dir) = temp_history_db("absent");
         let state = read_state(&db);
         assert!(state.last_check_at.is_none());
         assert!(state.latest_known.is_none());
@@ -255,7 +273,7 @@ mod tests {
 
     #[test]
     fn write_then_read_state_roundtrips() {
-        let db = temp_history_db("roundtrip");
+        let (db, _dir) = temp_history_db("roundtrip");
         let state = UpdateState {
             last_check_at: Some(1_700_000_000),
             latest_known: Some("1.8.0".into()),
@@ -289,7 +307,7 @@ mod tests {
     /// applying-метки через реальную HistoryDB (а не конструкцию struct).
     #[test]
     fn set_then_clear_applying_roundtrips_via_db() {
-        let db = temp_history_db("applying");
+        let (db, _dir) = temp_history_db("applying");
         assert!(applying_version(&db).is_none(), "baseline: метки нет");
 
         set_applying(&db, "9.9.9").expect("set_applying");
@@ -299,6 +317,20 @@ mod tests {
         assert!(applying_version(&db).is_none(), "после clear метка снята");
     }
 
+    /// `clear_applying_logged` снимает метку и безопасен при её отсутствии:
+    /// warn-лог не должен превращать идемпотентную очистку в падение.
+    #[test]
+    fn clear_applying_logged_clears_mark_idempotently() {
+        let (db, _dir) = temp_history_db("clear-logged");
+        set_applying(&db, "9.9.9").expect("set_applying");
+
+        clear_applying_logged(&db);
+        assert!(applying_version(&db).is_none(), "метка снята");
+
+        clear_applying_logged(&db);
+        assert!(applying_version(&db).is_none(), "повторная очистка безопасна");
+    }
+
     /// `dismiss` пишет `dismissed_version` в БД и тем самым подавляет
     /// `cached_pending_update` именно для dismiss'нутой версии.
     #[test]
@@ -306,7 +338,7 @@ mod tests {
         let newer = "9.9.9";
         assert!(is_newer(newer, APP_VERSION), "тест-версия должна быть новее текущей");
 
-        let db = temp_history_db("dismiss");
+        let (db, _dir) = temp_history_db("dismiss");
         write_state(
             &db,
             &UpdateState {

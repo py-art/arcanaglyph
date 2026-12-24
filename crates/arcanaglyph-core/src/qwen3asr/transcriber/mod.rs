@@ -16,7 +16,7 @@ use ort::session::Session;
 
 use crate::dsp::preprocess_to_f32_16k;
 use crate::error::ArcanaError;
-use crate::transcriber::Transcriber;
+use crate::transcriber::api::Transcriber;
 
 use super::mel;
 
@@ -38,11 +38,18 @@ const HIDDEN_SIZE: usize = 1024;
 const CHUNK_SIZE: usize = 100;
 const N_MELS: usize = 128;
 
+/// Служебный тег, завершающий префикс language tag.
+const ASR_TEXT_TAG: &str = "<asr_text>";
+/// Минимальная длина аудио для инференса, сэмплов при 16 кГц (~25 мс).
+const MIN_AUDIO_SAMPLES: usize = 400;
+/// Потолок числа генерируемых токенов за один `transcribe`.
+const MAX_NEW_TOKENS: usize = 512;
+
 /// Вырезает служебный префикс (language tag) до и включая `<asr_text>` и тримит.
 /// Если тега нет — просто тримит. Чистая функция.
 fn strip_asr_prefix(decoded: &str) -> String {
-    if let Some(idx) = decoded.find("<asr_text>") {
-        decoded[idx + 10..].trim().to_string()
+    if let Some(idx) = decoded.find(ASR_TEXT_TAG) {
+        decoded[idx + ASR_TEXT_TAG.len()..].trim().to_string()
     } else {
         decoded.trim().to_string()
     }
@@ -73,7 +80,7 @@ impl Transcriber for Qwen3AsrTranscriber {
     fn transcribe(&self, samples: &[i16], sample_rate: u32) -> Result<String, ArcanaError> {
         // Общий препроцессинг: обрезка тишины + i16→f32 + resample до 16 кГц.
         let audio_f32 = preprocess_to_f32_16k(samples, sample_rate);
-        if audio_f32.len() < 400 {
+        if audio_f32.len() < MIN_AUDIO_SAMPLES {
             return Ok(String::new());
         }
 
@@ -100,7 +107,7 @@ impl Transcriber for Qwen3AsrTranscriber {
         let mut generated = vec![first_token];
 
         // 5. Авторегрессивный цикл
-        let max_new_tokens = 512;
+        let max_new_tokens = MAX_NEW_TOKENS;
         for (cur_pos, _) in (seq_len as i64..).zip(0..max_new_tokens - 1) {
             // generated инициализирован непустым (first_token); let-else — защита от паники
             // на случай пустого вектора: пусто → генерировать больше нечего, выходим.
@@ -125,7 +132,7 @@ impl Transcriber for Qwen3AsrTranscriber {
         let token_ids_u32: Vec<u32> = generated.iter().map(|&id| id as u32).collect();
         let text = self
             .tokenizer
-            .decode(&token_ids_u32, true)
+            .decode(&token_ids_u32, &tokenizers::DecodeOptions::default())
             .map_err(|e| ArcanaError::Recognizer(format!("Decode: {}", e)))?;
 
         // Убираем служебные части (language tag, <asr_text>)

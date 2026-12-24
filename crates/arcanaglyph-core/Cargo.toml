@@ -2,7 +2,7 @@
 
 [package]
 name = "arcanaglyph-core"
-version = "1.10.6"
+version = "1.10.7"
 edition = "2024"
 
 [lib]
@@ -10,16 +10,16 @@ name = "arcanaglyph_core"
 path = "src/lib.rs"
 
 [dependencies]
-cpal = "0.16.0"
+cpal = "0.18"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2"
 tokio = { version = "1.47.1", features = ["full"] }
 tracing = "0.1.41"
-enigo = "0.3"
-toml = "0.8"
+enigo = "0.6"
+toml = "1"
 directories = "6"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 chrono = { version = "0.4", features = ["serde"] }
 
 # Опциональные зависимости движков (включаются через [features] ниже).
@@ -42,7 +42,7 @@ whisper-rs = { version = "0.16", features = ["tracing_backend"], optional = true
 ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "half", "api-20"], optional = true }
 ndarray = { version = "0.17", optional = true }
 rustfft = { version = "6", optional = true }
-tokenizers = { version = "0.21", optional = true }
+tokenizers = { version = "1", optional = true }
 
 [features]
 # По умолчанию — GigaAM v3 через ort (Microsoft pre-built ONNX Runtime, INT8). Быстро
@@ -69,6 +69,8 @@ gigaam-system-ort = ["dep:ort", "ort/load-dynamic", "dep:ndarray", "dep:rustfft"
 qwen3asr = ["dep:ort", "dep:ndarray", "dep:rustfft", "dep:tokenizers"]
 all-engines = ["vosk", "whisper", "gigaam", "qwen3asr"]
 cuda = ["ort?/cuda"]
+# Общие тестовые фикстуры для тестов app-крейта (в релиз не попадает).
+test-fixtures = []
 
 # XDG-portal API нужен только под Linux Wayland (RemoteDesktop). На Windows/macOS
 # это не собирается (zbus/D-Bus). Изоляция здесь даёт зелёный `cargo check` под Win/macOS.

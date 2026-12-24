@@ -38,13 +38,16 @@ mod ffi {
 #[cfg(target_os = "macos")]
 const K_IOHID_REQUEST_TYPE_LISTEN_EVENT: u32 = 1;
 
+// Человекочитаемая метка выданного гранта — единый текст лога и статуса.
+const STATUS_GRANTED: &str = "granted";
+
 // Человекочитаемая метка для IOHIDAccessType. Чистая функция (без FFI) —
 // компилируется и тестируется на всех платформах, не только в macOS-CI; на
 // не-macOS её зовёт только тест, поэтому глушим dead_code там.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn hid_access_label(status: u32) -> &'static str {
     match status {
-        0 => "granted",
+        0 => STATUS_GRANTED,
         1 => "denied — глобальный хоткей не сработает",
         _ => "unknown (ещё не запрашивалось)",
     }
@@ -63,7 +66,7 @@ pub fn log_macos_permission_status() {
     tracing::info!(
         "[macOS permissions] Accessibility (вставка текста) = {}",
         if accessibility {
-            "granted"
+            STATUS_GRANTED
         } else {
             "denied — вставка текста не сработает"
         }
