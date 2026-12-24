@@ -9,6 +9,11 @@
 //   - model-management feature брать пути моделей из originalConfig
 //     как fallback при пустом input'е (см. getModelPathFromCard).
 
+/**
+ * Снимок формы settings: текущие значения полей конфига (зеркало `CoreConfig`
+ * плюс UI-only `history_filter_secs`). Хранится как originalConfig для
+ * подсветки изменений и fallback'ов при пустых input'ах.
+ */
 export interface SettingsConfigSnapshot {
   transcriber: string;
   model_path: string;
@@ -39,6 +44,7 @@ export interface SettingsConfigSnapshot {
   history_filter_secs?: number;
 }
 
+/** Флаги SIMD-возможностей CPU, полученные с backend'а: от них зависит доступность движков и моделей. */
 export interface CpuFeatures {
   avx: boolean;
   avx2: boolean;

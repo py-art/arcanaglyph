@@ -5,6 +5,42 @@
 // `registry` (guard в download_model, get_models), и `download::ensure_active_model`
 // зависели от него, не образуя цикла `download ↔ registry`.
 
+use arcanaglyph_core::CoreConfig;
+
+/// Путь к модели движка в конфиге по строковому id движка. Единый маппинг
+/// `transcriber_type → поле CoreConfig`: раньше этот `match` дублировался в
+/// `download::resolve_active_model_path`, `registry::resolve_model_file_path`,
+/// `registry::apply_model_config_path` и `registry::clear_model_config_path_if_matches`.
+/// `None` — неизвестный тип движка. Чистая функция — тестируема без диска.
+pub(crate) fn config_model_path<'a>(cfg: &'a CoreConfig, transcriber_type: &str) -> Option<&'a std::path::Path> {
+    let path = match transcriber_type {
+        "vosk" => &cfg.model_path,
+        "whisper" => &cfg.whisper_model_path,
+        "gigaam" => &cfg.gigaam_model_path,
+        "gigaam-rnnt" => &cfg.gigaam_rnnt_model_path,
+        "qwen3asr" => &cfg.qwen3asr_model_path,
+        _ => return None,
+    };
+    Some(path)
+}
+
+/// Мутабельная ссылка на поле конфига с путём модели движка — тот же единый
+/// маппинг, что и в [`config_model_path`], для записи/очистки. `None` — неизвестный
+/// тип движка.
+pub(crate) fn config_model_path_mut<'a>(
+    cfg: &'a mut CoreConfig,
+    transcriber_type: &str,
+) -> Option<&'a mut std::path::PathBuf> {
+    match transcriber_type {
+        "vosk" => Some(&mut cfg.model_path),
+        "whisper" => Some(&mut cfg.whisper_model_path),
+        "gigaam" => Some(&mut cfg.gigaam_model_path),
+        "gigaam-rnnt" => Some(&mut cfg.gigaam_rnnt_model_path),
+        "qwen3asr" => Some(&mut cfg.qwen3asr_model_path),
+        _ => None,
+    }
+}
+
 /// Главный файл модели, размер которого валидируется по `min_size`. Для whisper это
 /// сам путь (он и есть файл), для директорных движков — ключевой файл внутри.
 /// `None` — у движка нет одного «главного» файла для size-проверки (vosk/неизвестный).
@@ -129,6 +165,52 @@ mod tests {
         // Неизвестный тип: main_file = None, доп-файлов нет → достаточно наличия пути.
         assert!(is_model_installed(&dir, "totally-unknown", None));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_config_model_path_maps_each_type_and_unknown() {
+        let cfg = CoreConfig {
+            model_path: PathBuf::from("/m/vosk"),
+            whisper_model_path: PathBuf::from("/m/ggml.bin"),
+            gigaam_model_path: PathBuf::from("/m/gigaam"),
+            gigaam_rnnt_model_path: PathBuf::from("/m/rnnt"),
+            qwen3asr_model_path: PathBuf::from("/m/qwen"),
+            ..Default::default()
+        };
+        assert_eq!(config_model_path(&cfg, "vosk"), Some(std::path::Path::new("/m/vosk")));
+        assert_eq!(
+            config_model_path(&cfg, "whisper"),
+            Some(std::path::Path::new("/m/ggml.bin"))
+        );
+        assert_eq!(
+            config_model_path(&cfg, "gigaam"),
+            Some(std::path::Path::new("/m/gigaam"))
+        );
+        assert_eq!(
+            config_model_path(&cfg, "gigaam-rnnt"),
+            Some(std::path::Path::new("/m/rnnt"))
+        );
+        assert_eq!(
+            config_model_path(&cfg, "qwen3asr"),
+            Some(std::path::Path::new("/m/qwen"))
+        );
+        assert_eq!(config_model_path(&cfg, "totally-unknown"), None);
+    }
+
+    #[test]
+    fn test_config_model_path_mut_maps_each_type_and_unknown() {
+        let mut cfg = CoreConfig::default();
+        *config_model_path_mut(&mut cfg, "vosk").unwrap() = PathBuf::from("/v");
+        *config_model_path_mut(&mut cfg, "whisper").unwrap() = PathBuf::from("/w");
+        *config_model_path_mut(&mut cfg, "gigaam").unwrap() = PathBuf::from("/g");
+        *config_model_path_mut(&mut cfg, "gigaam-rnnt").unwrap() = PathBuf::from("/r");
+        *config_model_path_mut(&mut cfg, "qwen3asr").unwrap() = PathBuf::from("/q");
+        assert_eq!(cfg.model_path, PathBuf::from("/v"));
+        assert_eq!(cfg.whisper_model_path, PathBuf::from("/w"));
+        assert_eq!(cfg.gigaam_model_path, PathBuf::from("/g"));
+        assert_eq!(cfg.gigaam_rnnt_model_path, PathBuf::from("/r"));
+        assert_eq!(cfg.qwen3asr_model_path, PathBuf::from("/q"));
+        assert!(config_model_path_mut(&mut cfg, "totally-unknown").is_none());
     }
 
     #[test]

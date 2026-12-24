@@ -34,6 +34,18 @@ impl VoskTranscriber {
             recognizer: Mutex::new(recognizer),
         })
     }
+
+    /// Общий путь приёма аудио для `transcribe` и `accept_waveform`: пустая волна
+    /// контрактно ничего не делает (см. `Transcriber::accept_waveform`), иначе
+    /// сэмплы уходят в распознаватель, а отказ движка становится `Recognizer`.
+    fn feed(rec: &mut vosk::Recognizer, samples: &[i16]) -> Result<(), ArcanaError> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        rec.accept_waveform(samples)
+            .map_err(|e| ArcanaError::Recognizer(format!("Ошибка обработки аудио: {:?}", e)))?;
+        Ok(())
+    }
 }
 
 impl Transcriber for VoskTranscriber {
@@ -44,10 +56,7 @@ impl Transcriber for VoskTranscriber {
             .map_err(|e| ArcanaError::Internal(format!("Mutex отравлен: {}", e)))?;
 
         // Прогоняем все сэмплы (нужно для retranscribe, когда данные не шли через accept_waveform)
-        if !samples.is_empty() {
-            rec.accept_waveform(samples)
-                .map_err(|e| ArcanaError::Recognizer(format!("Ошибка обработки аудио: {:?}", e)))?;
-        }
+        Self::feed(&mut rec, samples)?;
 
         let final_result = rec
             .final_result()
@@ -67,9 +76,7 @@ impl Transcriber for VoskTranscriber {
             .recognizer
             .lock()
             .map_err(|e| ArcanaError::Internal(format!("Mutex отравлен: {}", e)))?;
-        rec.accept_waveform(samples)
-            .map_err(|e| ArcanaError::Recognizer(format!("Ошибка при обработке аудиоданных: {:?}", e)))?;
-        Ok(())
+        Self::feed(&mut rec, samples)
     }
 
     fn partial_result(&self) -> String {

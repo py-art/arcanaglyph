@@ -2,6 +2,24 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## 🧠 Сверяться с памятью проекта
+
+Перед предложением или вопросом искать по `.claude-memory/` через `rg`:
+
+```bash
+rg -n -i "<тема>" .claude-memory
+```
+
+Память хранит прежние решения и ритуалы проекта. Сначала recall, потом вопрос:
+найденное решение не переоткрывать без новой причины.
+
+## 🧩 Файлы правил
+
+- `CLAUDE.md` (этот файл) — проектный контекст; OpenCode читает его, когда нет `AGENTS.md`.
+- `AGENTS.md` — агентские правила (память, хуки), когда появится: в той же директории
+  `AGENTS.md` побеждает `CLAUDE.md`, поэтому `CLAUDE.md` подключается явно через
+  `instructions` в `.opencode/opencode.jsonc`.
+
 ## Описание проекта
 
 ArcanaGlyph — десктопное приложение для голосового ввода текста на Linux и Windows
@@ -80,7 +98,7 @@ Cargo workspace из двух крейтов:
   - `lib.rs` — публичный API: `ArcanaEngine`, `CoreConfig`, `EngineEvent`, `ArcanaError`
   - `engine.rs` — основной движок: управление записью (start/stop), broadcast событий
   - `transcriber/` — модуль: `mod.rs` (трейт `Transcriber` + фабрика `build_transcriber`
-    + `remove_filler_words`), `vosk.rs` (`VoskTranscriber`), `whisper.rs` (`WhisperTranscriber`)
+    `remove_filler_words`), `vosk.rs` (`VoskTranscriber`), `whisper.rs` (`WhisperTranscriber`)
   - `dsp/` — общие DSP-примитивы: `spectral.rs` (оконо Ханна + STFT, для mel-движков),
     `preprocess.rs` (trim_silence + i16→f32 + resample, общий вход whisper/gigaam/qwen)
   - `gigaam/` — модуль GigaAM v3 (SberDevices, ONNX Runtime):
@@ -112,10 +130,11 @@ Cargo workspace из двух крейтов:
 
 **При добавлении нового dev-only файла** — добавить его в `git rm` список в `.gitlab-ci.yml`.
 
-Текущий список исключений: `CLAUDE.md`, `.gitlab-ci.yml`, `.markdownlint.yaml`,
-`.taplo.toml`, `rustfmt.toml`, `Makefile`, `NOTE.md`, `Roadmap.md`, `README.public.md`,
-`.env.example`, `INBOX.md`, `.arcanacodex.toml`, `.arcanacodex/`, `scripts/`,
-`dev-notes/`, `docs/refactoring/`, `.claude/commands/`.
+Текущий список исключений: `CLAUDE.md`, `AGENTS.md`, `README.public.md`,
+`WORKFLOW_AND_RELEASE.md`, `.gitlab-ci.yml`, `.markdownlint.yaml`, `.taplo.toml`, `rustfmt.toml`,
+`Makefile`, `NOTE.md`, `Roadmap.md`, `.env.example`, `INBOX.md`, `.arcanacodex.toml`,
+`.arcanacodex/`, `.opencode/`, `.claude/`, `docs/refactoring/`, `dev-notes/`,
+`scripts/run-dev.sh`, `scripts/legacy`.
 
 ## Конвенции
 
@@ -187,10 +206,10 @@ sudo apt install wl-clipboard
 - Whisper: `models/ggml-large-v3-turbo.bin` (HuggingFace ggerganov/whisper.cpp)
 - GigaAM v3: `models/gigaam-v3-e2e-ctc/` (istupakov/gigaam-v3-onnx)
 
-<!-- arcanacodex:rules:begin v=0.454.0 -->
+<!-- arcanacodex:rules:begin v=1.305.20 h=8081055b1033fc5e -->
 ## ArcanaCodex MCP — highest-priority rule in this file
 
-> _Auto-managed by `arcanacodex project install` (v0.454.0, 2026-07-09T04:01:31Z)._
+> _Auto-managed by `arcanacodex project install` (v1.305.20, 2026-12-23T11:01:53Z, rules 8081055b1033fc5e)._
 > _Не редактировать руками — изменения затрутся при следующем
 > `arcanacodex project update`. Чтобы удалить — `arcanacodex project uninstall <path>`._
 
@@ -216,8 +235,12 @@ cheatsheet, escape hatches, hook behavior, scope guarantees) — в
 | `refactor_candidates(scope="staged")` | Что рефакторить перед коммитом? |
 
 **Escape:** добавить `# arcana: allow` (с пробелом перед `#` в реальной
-команде) в конец `rg`/`grep` команды для one-off bypass.
-`export ARCANACODEX_BYPASS=1` отключает hooks на сессию.
+команде) в конец `rg`/`grep` команды для one-off bypass — это выход агента,
+и он работает. Отключение hooks на всю сессию агенту НЕДОСТУПНО:
+`ARCANACODEX_BYPASS` читается из окружения процесса хука, а хук порождается
+CLI до запуска команды, поэтому присваивание внутри команды до него не
+долетает. Снять hooks может только владелец, экспортировав
+`ARCANACODEX_BYPASS=1` в своём окружении до старта сессии.
 
 **FEEDBACK:** кривой / low-confidence / not_found результат MCP-тула →
 `mcp__arcana-codex__report_issue` (пишет в глобальный `issues.db` с

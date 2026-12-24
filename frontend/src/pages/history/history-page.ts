@@ -14,17 +14,25 @@ import { mountHistoryExport } from '../../features/history-export/history-export
 import { renderHistoryEntries, stopCurrentPlayer } from './render';
 
 const HIST_PER_PAGE = 10;
+
+// Повторяющееся DOM-событие клика.
+const EVENT_CLICK = 'click';
+
+// Длительности toast-уведомлений (мс).
+const TOAST_MS_SHORT = 1500;
+const TOAST_MS_ERROR = 3000;
+
 let histPage = 0;
 
 // Навигация в меню → история/about + закрытие save-notice при уходе со страницы
 // settings (раньше делалось в menuBtn-handler'е, теперь — через subscribePage).
 function bindHistoryNavigation(loadHistory: () => Promise<void>): void {
-  document.getElementById('menu-history')?.addEventListener('click', () => {
+  document.getElementById('menu-history')?.addEventListener(EVENT_CLICK, () => {
     showPage('history');
     histPage = 0;
     void loadHistory();
   });
-  document.getElementById('menu-about')?.addEventListener('click', () => {
+  document.getElementById('menu-about')?.addEventListener(EVENT_CLICK, () => {
     showPage('about');
   });
   subscribePage(page => {
@@ -40,9 +48,9 @@ function bindPeriodFilter(hPeriod: HTMLElement, loadHistory: () => Promise<void>
     await loadHistory();
     try {
       await invoke('set_history_filter', { secs: parseInt(hPeriod.dataset.value || '0') || 0 });
-      showToast(i18n.t('toast.saved'), 'success', 1500);
+      showToast(i18n.t('toast.saved'), 'success', TOAST_MS_SHORT);
     } catch (e) {
-      showToast(`${i18n.t('toast.save_error')}: ${e}`, 'error', 3000);
+      showToast(`${i18n.t('toast.save_error')}: ${e}`, 'error', TOAST_MS_ERROR);
     }
   });
 }
@@ -73,14 +81,14 @@ function bindPagination(
   histNext: HTMLButtonElement,
   loadHistory: () => Promise<void>,
 ): void {
-  histPrev.addEventListener('click', () => {
+  histPrev.addEventListener(EVENT_CLICK, () => {
     if (histPage > 0) {
       histPage--;
       void loadHistory();
       historyPageEl.scrollTop = 0;
     }
   });
-  histNext.addEventListener('click', () => {
+  histNext.addEventListener(EVENT_CLICK, () => {
     histPage++;
     void loadHistory();
     historyPageEl.scrollTop = 0;
@@ -89,7 +97,7 @@ function bindPagination(
 
 // Кнопка «Очистить историю» с подтверждением.
 function bindClearButton(loadHistory: () => Promise<void>): void {
-  document.getElementById('h-clear-btn')?.addEventListener('click', async () => {
+  document.getElementById('h-clear-btn')?.addEventListener(EVENT_CLICK, async () => {
     if (await showConfirm(i18n.t('history.confirm_clear'))) {
       await invoke('clear_history');
       await loadHistory();
@@ -97,6 +105,11 @@ function bindClearButton(loadHistory: () => Promise<void>): void {
   });
 }
 
+/**
+ * Инициализирует страницу истории транскрибаций: пагинацию, фильтр периода,
+ * очистку списка и первичную загрузку с рендером. Если обязательных
+ * элементов нет — no-op.
+ */
 export function mountHistoryPage(): void {
   const historyPageEl = document.getElementById('history-page');
   const historyList = document.getElementById('history-list');

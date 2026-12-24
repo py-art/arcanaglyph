@@ -7,7 +7,7 @@
 import { invoke } from '../../shared/lib/tauri';
 import { i18n } from '../../shared/lib/i18n';
 import { collectMicGainOverrides } from './mic-device';
-import { normalizePreload, normalizeTranscriber } from './engine-availability';
+import { ENGINE_WHISPER, normalizePreload, normalizeTranscriber } from './engine-availability';
 import { getModelPathFromCard } from '../model-management/model-cards';
 import { getHotkeyValue } from '../hotkey-config/hotkey-config';
 import { settingsState, type SettingsConfigSnapshot } from './state';
@@ -24,12 +24,12 @@ export function resolveWhisperSelection(
   }
   const sep = baseDir.endsWith('/') ? '' : '/';
   const file = dropdownValue === 'whisper-tiny' ? 'ggml-tiny.bin' : 'ggml-large-v3-turbo.bin';
-  return { transcriber: 'whisper', whisperPathOverride: baseDir + sep + file };
+  return { transcriber: ENGINE_WHISPER, whisperPathOverride: baseDir + sep + file };
 }
 
 /** Список движков с включённым preload-тумблером (порядок — как в форме). */
 function collectPreloadSelection(): string[] {
-  return ['vosk', 'whisper', 'gigaam', 'gigaam-rnnt', 'qwen3asr']
+  return ['vosk', ENGINE_WHISPER, 'gigaam', 'gigaam-rnnt', 'qwen3asr']
     .filter(e => document.getElementById(`s-preload-${e}`)!.classList.contains('on'));
 }
 
@@ -54,7 +54,7 @@ export function getFormConfig(): SettingsConfigSnapshot {
   return {
     transcriber,
     model_path: getModelPathFromCard('vosk'),
-    whisper_model_path: whisperPathOverride || getModelPathFromCard('whisper'),
+    whisper_model_path: whisperPathOverride || getModelPathFromCard(ENGINE_WHISPER),
     gigaam_model_path: getModelPathFromCard('gigaam'),
     gigaam_rnnt_model_path: getModelPathFromCard('gigaam-rnnt'),
     qwen3asr_model_path: getModelPathFromCard('qwen3asr'),
@@ -129,6 +129,10 @@ async function registerWaylandHotkeys(cfg: SettingsConfigSnapshot): Promise<void
   });
 }
 
+/**
+ * Сохраняет конфиг через backend и на Wayland регистрирует GNOME-хоткеи
+ * через gsettings. Ошибка регистрации только логируется: конфиг уже сохранён.
+ */
 export async function saveConfig(cfg: SettingsConfigSnapshot): Promise<void> {
   await invoke('save_config', { config: cfg });
 

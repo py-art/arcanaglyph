@@ -22,7 +22,12 @@ const MARGIN = 24;
 const TOP_OFFSET = 48;
 const BOTTOM_OFFSET = 60;
 
+/**
+ * Расширение GNOME Shell: позиционирует окно виджета ArcanaGlyph по значению
+ * gsettings-ключа `position` в обход запрета Wayland на приложенческое позиционирование.
+ */
 export default class ArcanaGlyphWidgetExtension extends Extension {
+    /** Подключает слушатели появления окон и смены позиции и применяет позицию к уже открытым окнам. */
     enable() {
         this._settings = this.getSettings();
         this._mapHandlerId = global.window_manager.connect('map', (_wm, actor) => {
@@ -37,6 +42,7 @@ export default class ArcanaGlyphWidgetExtension extends Extension {
         this._forEachWidget(win => this._positionWindow(win));
     }
 
+    /** Снимает слушатели и освобождает объект настроек. */
     disable() {
         if (this._mapHandlerId) {
             global.window_manager.disconnect(this._mapHandlerId);
@@ -49,6 +55,10 @@ export default class ArcanaGlyphWidgetExtension extends Extension {
         this._settings = null;
     }
 
+    /**
+     * Откладывает позиционирование окна виджета на 50 мс после map:
+     * frame_rect в момент события ещё может быть нулевым.
+     */
     _maybePosition(win) {
         if (!win || win.get_title() !== WIDGET_TITLE) return;
         // Окно map'ится сразу но frame_rect ещё может быть нулевым;
@@ -57,6 +67,7 @@ export default class ArcanaGlyphWidgetExtension extends Extension {
         setTimeout(() => this._positionWindow(win), 50);
     }
 
+    /** Обходит открытые окна и вызывает fn для каждого окна виджета. */
     _forEachWidget(fn) {
         global.get_window_actors().forEach(actor => {
             const win = actor.meta_window;
@@ -64,6 +75,7 @@ export default class ArcanaGlyphWidgetExtension extends Extension {
         });
     }
 
+    /** Перемещает окно виджета в точку из `position` в пределах рабочей области его монитора. */
     _positionWindow(win) {
         if (!this._settings) return;
         const pos = this._settings.get_string('position') || 'bottom-center';

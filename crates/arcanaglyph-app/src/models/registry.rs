@@ -7,7 +7,7 @@
 // `download ↔ registry`).
 
 use super::download::{DownloadCtx, ModelDownloadSpec, download_model_files};
-use super::installed::is_model_installed;
+use super::installed::{config_model_path, config_model_path_mut, is_model_installed};
 use arcanaglyph_core::CoreConfig;
 
 /// Резолвит путь к файлу модели для проверки наличия и отображения в UI.
@@ -25,17 +25,12 @@ fn resolve_model_file_path(transcriber_type: &str, default_filename: &str, confi
     if transcriber_type == "whisper" {
         return config.models_base_dir.join(default_filename);
     }
-    let config_path = match transcriber_type {
-        "gigaam" => &config.gigaam_model_path,
-        "gigaam-rnnt" => &config.gigaam_rnnt_model_path,
-        "qwen3asr" => &config.qwen3asr_model_path,
-        // vosk и неизвестные движки исторически читают `model_path`.
-        _ => &config.model_path,
-    };
+    // vosk и неизвестные движки исторически читают `model_path`.
+    let config_path = config_model_path(config, transcriber_type).unwrap_or(&config.model_path);
     if config_path.as_os_str().is_empty() {
         config.models_base_dir.join(default_filename)
     } else {
-        config_path.clone()
+        config_path.to_path_buf()
     }
 }
 
@@ -89,22 +84,166 @@ pub fn get_models() -> Result<serde_json::Value, String> {
     Ok(serde_json::json!(result))
 }
 
+/// Канонизирует `path` и требует, чтобы результат лежал внутри `dir`.
+///
+/// `delete_model` получает путь по IPC, поэтому без этой проверки можно было бы
+/// удалить рекурсивно (`remove_dir_all`) произвольный каталог. Канонизация
+/// резолвит `..` и симлинки: ссылка изнутри каталога наружу окажется снаружи и
+/// будет отвергнута. Несуществующий путь сюда не попадает — удаление тогда
+/// идемпотентно пропускается.
+async fn ensure_within_dir(path: &std::path::Path, dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let canonical_path = tokio::fs::canonicalize(path)
+        .await
+        .map_err(|e| format!("Не удалось канонизировать путь {}: {}", path.display(), e))?;
+    let canonical_dir = tokio::fs::canonicalize(dir)
+        .await
+        .map_err(|e| format!("Не удалось канонизировать каталог {}: {}", dir.display(), e))?;
+    if !canonical_path.starts_with(&canonical_dir) {
+        return Err(format!(
+            "Путь {} находится вне каталога моделей {}",
+            path.display(),
+            canonical_dir.display()
+        ));
+    }
+    Ok(canonical_path)
+}
+
+/// Лексическая нормализация пути: убирает `.` и схлопывает `..` без обращения к ФС.
+///
+/// Нужна ДО создания каталога: `create_dir_all(base/new/../../etc)` сначала создал бы
+/// `new`, а потом вышел бы за пределы каталога моделей. `PathBuf::pop` на корне
+/// оставляет корень, поэтому `..` выше `/` не выходит.
+fn normalize_lexically(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut normalized = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// Ближайший существующий предок `path` в каноническом виде.
+///
+/// Для ещё не созданного каталога сам путь канонизировать нельзя, а его существующий
+/// предок показывает, не ведёт ли путь наружу через симлинк, — это позволяет проверить
+/// containment ДО `create_dir_all`.
+async fn canonical_existing_ancestor(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let mut candidate = path;
+    loop {
+        match tokio::fs::canonicalize(candidate).await {
+            Ok(canonical) => return Ok(canonical),
+            Err(e) => match candidate.parent() {
+                Some(parent) => candidate = parent,
+                None => {
+                    return Err(format!(
+                        "Не удалось канонизировать ни одного предка {}: {}",
+                        path.display(),
+                        e
+                    ));
+                }
+            },
+        }
+    }
+}
+
+/// Проверяет, что каталог скачивания из IPC лежит внутри каталога моделей, и создаёт
+/// его. Возвращает канонический путь каталога.
+///
+/// Проверка в три слоя, чтобы `create_dir_all` не создал ни одного каталога вне базы:
+/// лексическая нормализация (`..`), канонизация существующего предка (симлинк) и
+/// финальный `ensure_within_dir` уже после создания.
+async fn ensure_download_dir_within_models(
+    dest_dir: &std::path::Path,
+    models_dir: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    tokio::fs::create_dir_all(models_dir)
+        .await
+        .map_err(|e| format!("Не удалось создать каталог моделей {}: {}", models_dir.display(), e))?;
+    let canonical_models = tokio::fs::canonicalize(models_dir).await.map_err(|e| {
+        format!(
+            "Не удалось канонизировать каталог моделей {}: {}",
+            models_dir.display(),
+            e
+        )
+    })?;
+
+    let normalized_models = normalize_lexically(models_dir);
+    let normalized = normalize_lexically(dest_dir);
+    // dest мог прийти в исходной (возможно, симлинкованной) форме базы или уже в
+    // канонической — обе формы приводим к канонической базе.
+    let target = if let Ok(rel) = normalized.strip_prefix(&normalized_models) {
+        canonical_models.join(rel)
+    } else if normalized.starts_with(&canonical_models) {
+        normalized
+    } else {
+        return Err(format!(
+            "Каталог {} находится вне каталога моделей {}",
+            dest_dir.display(),
+            canonical_models.display()
+        ));
+    };
+
+    // До создания: существующий предок не должен выводить за пределы базы по симлинку.
+    let ancestor = canonical_existing_ancestor(&target).await?;
+    ensure_within_dir(&ancestor, &canonical_models).await?;
+
+    tokio::fs::create_dir_all(&target)
+        .await
+        .map_err(|e| format!("Не удалось создать каталог {}: {}", target.display(), e))?;
+
+    // После создания: финальная проверка канонизированного пути.
+    ensure_within_dir(&target, &canonical_models).await
+}
+
+/// Проверяет, что запрошенный из IPC URL главного файла принадлежит реестровой записи
+/// `model_id`, и возвращает эту запись.
+///
+/// `url` и `dest_dir` приходят из webview: без проверки команда превращается в
+/// «скачай произвольный URL в произвольный путь» (CWE-22/918). Единственный легитимный
+/// источник URL главного файла — `SpeechModelInfo::download_url`.
+fn registry_model_for_url(
+    model_id: &str,
+    url: &str,
+) -> Result<&'static arcanaglyph_core::transcription_models::SpeechModelInfo, String> {
+    let model = arcanaglyph_core::transcription_models::find(model_id)
+        .ok_or_else(|| format!("Модель '{}' не найдена в реестре", model_id))?;
+    if model.download_url != url {
+        return Err(format!("URL не совпадает с реестровым для модели '{}'", model_id));
+    }
+    Ok(model)
+}
+
 /// Удаляет файлы модели с диска (idempotent — отсутствие файла не ошибка). Whisper
 /// хранит сам `.bin`-файл → `remove_file`; директорные движки (Vosk/GigaAM/Qwen3-ASR)
 /// → `remove_dir_all`. Вынесено из `delete_model` ради снижения сложности. Async (fs)
-/// — не юнит-тестируется (проверяется live).
-async fn remove_model_from_disk(transcriber_type: &str, pb: &std::path::Path) -> Result<(), String> {
-    if !pb.exists() {
+/// — сам не юнит-тестируется (проверяется live), containment-хелпер покрыт тестами.
+async fn remove_model_from_disk(
+    transcriber_type: &str,
+    pb: &std::path::Path,
+    models_dir: &std::path::Path,
+) -> Result<(), String> {
+    // Async-версии проверок: у Path::exists/is_dir внутри синхронный stat, который
+    // блокирует реактор прямо в async-контексте.
+    if !tokio::fs::try_exists(pb).await.unwrap_or(false) {
         return Ok(());
     }
+    // Путь пришёл из IPC: удалять можно только то, что реально лежит в каталоге моделей.
+    let pb = ensure_within_dir(pb, models_dir).await?;
+    let is_dir = tokio::fs::metadata(&pb).await.map(|m| m.is_dir()).unwrap_or(false);
     // Директорные движки удаляют дерево; whisper (и вырожденный «не директория») — файл.
-    if transcriber_type != "whisper" && pb.is_dir() {
-        tokio::fs::remove_dir_all(pb)
+    if transcriber_type != "whisper" && is_dir {
+        tokio::fs::remove_dir_all(&pb)
             .await
             .map_err(|e| format!("Не удалось удалить директорию {}: {}", pb.display(), e))?;
         tracing::info!("Удалена директория модели: {}", pb.display());
     } else {
-        tokio::fs::remove_file(pb)
+        tokio::fs::remove_file(&pb)
             .await
             .map_err(|e| format!("Не удалось удалить файл {}: {}", pb.display(), e))?;
         tracing::info!("Удалён файл модели: {}", pb.display());
@@ -128,10 +267,12 @@ pub async fn delete_model(model_id: String, path: String) -> Result<(), String> 
         .ok_or_else(|| format!("Модель '{}' не найдена в реестре", model_id))?;
     let pb = std::path::PathBuf::from(&path);
 
-    remove_model_from_disk(model_info.transcriber_type, &pb).await?;
+    // config нужен дважды: models_base_dir для containment-проверки пути из IPC
+    // и очистка config-пути после удаления.
+    let mut config = CoreConfig::load().map_err(|e| e.to_string())?;
+    remove_model_from_disk(model_info.transcriber_type, &pb, &config.models_base_dir).await?;
 
     // Чистим config-путь, если он совпадает с удалённым.
-    let mut config = CoreConfig::load().map_err(|e| e.to_string())?;
     if clear_model_config_path_if_matches(&mut config, model_info.transcriber_type, &pb) {
         config.save().map_err(|e| e.to_string())?;
         tracing::info!(
@@ -163,14 +304,10 @@ fn model_install_path(
 /// сохраняет config); `false` для неизвестного типа. Чистая функция — мутирует
 /// config без I/O, тестируема без tauri.
 fn apply_model_config_path(config: &mut CoreConfig, transcriber_type: &str, path: std::path::PathBuf) -> bool {
-    match transcriber_type {
-        "vosk" => config.model_path = path,
-        "whisper" => config.whisper_model_path = path,
-        "gigaam" => config.gigaam_model_path = path,
-        "gigaam-rnnt" => config.gigaam_rnnt_model_path = path,
-        "qwen3asr" => config.qwen3asr_model_path = path,
-        _ => return false,
-    }
+    let Some(field) = config_model_path_mut(config, transcriber_type) else {
+        return false;
+    };
+    *field = path;
     true
 }
 
@@ -184,15 +321,10 @@ fn clear_model_config_path_if_matches(
     transcriber_type: &str,
     deleted_path: &std::path::Path,
 ) -> bool {
-    let field = match transcriber_type {
-        "vosk" => &mut config.model_path,
-        "whisper" => &mut config.whisper_model_path,
-        "gigaam" => &mut config.gigaam_model_path,
-        "gigaam-rnnt" => &mut config.gigaam_rnnt_model_path,
-        "qwen3asr" => &mut config.qwen3asr_model_path,
-        _ => return false,
+    let Some(field) = config_model_path_mut(config, transcriber_type) else {
+        return false;
     };
-    if field == deleted_path {
+    if field.as_path() == deleted_path {
         *field = std::path::PathBuf::new();
         true
     } else {
@@ -223,7 +355,10 @@ fn persist_downloaded_model_path(transcriber_type: &str, main_dest: &std::path::
     }
 }
 
-/// Tauri-команда: скачать модель (один или несколько файлов) с прогрессом
+/// Tauri-команда: скачать модель (один или несколько файлов) с прогрессом.
+///
+/// `url` и `dest_dir` приходят из webview, поэтому проверяются: URL обязан быть
+/// реестровым для `model_id`, каталог — лежать внутри `models_base_dir`.
 #[tauri::command]
 pub async fn download_model(
     model_id: String,
@@ -233,15 +368,13 @@ pub async fn download_model(
 ) -> Result<(), String> {
     use tauri::Emitter;
 
-    let dest_path = std::path::PathBuf::from(&dest_dir);
-    let _ = tokio::fs::create_dir_all(&dest_path).await;
+    // Находим модель в реестре: она же источник легитимного URL и extra_files.
+    let model_info = registry_model_for_url(&model_id, &url)?;
+    let config = CoreConfig::load().map_err(|e| e.to_string())?;
+    let dest_path =
+        ensure_download_dir_within_models(&std::path::PathBuf::from(&dest_dir), &config.models_base_dir).await?;
 
-    // Находим модель в реестре для extra_files
-    let model_info = arcanaglyph_core::transcription_models::find(&model_id);
-    let extra_files: Vec<(&str, &str)> = model_info
-        .and_then(|m| m.extra_files)
-        .map(|files| files.to_vec())
-        .unwrap_or_default();
+    let extra_files: Vec<(&str, &str)> = model_info.extra_files.map(|files| files.to_vec()).unwrap_or_default();
 
     let total_files = 1 + extra_files.len();
     let ctx = DownloadCtx {
@@ -253,19 +386,18 @@ pub async fn download_model(
     // Скачиваем основной файл
     let main_filename = url.rsplit('/').next().unwrap_or("model");
     let main_dest = dest_path.join(main_filename);
-    let min_size = model_info.and_then(|m| m.expected_min_size_bytes);
+    let min_size = model_info.expected_min_size_bytes;
 
     // Guard: если модель уже установлена и валидна — не качаем заново. Это защищает от
     // двойного клика, ре-нажатия после ошибки в другой части flow и от ситуации
     // «config пустой, но файлы на диске лежат» (ручная подкладка). Config-путь обновим
     // ниже как обычно, чтобы карточка перерисовалась корректно.
-    let already_installed = match model_info {
-        Some(m) => {
-            let install_path = model_install_path(m.transcriber_type, &main_dest, &dest_path);
-            is_model_installed(&install_path, m.transcriber_type, m.expected_min_size_bytes)
-        }
-        None => false,
-    };
+    let install_path = model_install_path(model_info.transcriber_type, &main_dest, &dest_path);
+    let already_installed = is_model_installed(
+        &install_path,
+        model_info.transcriber_type,
+        model_info.expected_min_size_bytes,
+    );
     if already_installed {
         tracing::info!(
             "Модель '{}' уже установлена в {} — пропускаем скачивание",
@@ -286,10 +418,9 @@ pub async fn download_model(
     }
 
     // Авто-обновление config-пути для скачанной модели (детали — в doc хелпера).
-    if let Some(model_info) = model_info {
-        persist_downloaded_model_path(model_info.transcriber_type, &main_dest, &dest_path);
-    }
+    persist_downloaded_model_path(model_info.transcriber_type, &main_dest, &dest_path);
 
+    // UI-уведомление best-effort: результат команды уже вернётся вызывающему.
     let _ = app.emit(
         "download://complete",
         serde_json::json!({
@@ -413,5 +544,129 @@ mod tests {
             resolve_model_file_path("gigaam-rnnt", "gigaam-v3-e2e-rnnt", &config),
             PathBuf::from("/base/gigaam-v3-e2e-rnnt")
         );
+    }
+
+    #[tokio::test]
+    async fn test_ensure_within_dir_accepts_model_inside_base_dir() {
+        let base = tempfile::tempdir().unwrap();
+        let model_dir = base.path().join("models").join("gigaam-v3");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let got = ensure_within_dir(&model_dir, &base.path().join("models"))
+            .await
+            .unwrap();
+        assert_eq!(got, std::fs::canonicalize(&model_dir).unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_ensure_within_dir_rejects_outside_and_dotdot_escape() {
+        let base = tempfile::tempdir().unwrap();
+        let models = base.path().join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let outside = base.path().join("secret.txt");
+        std::fs::write(&outside, "x").unwrap();
+        // Путь вне каталога моделей отвергается.
+        assert!(ensure_within_dir(&outside, &models).await.is_err());
+        // `..`-выход из каталога моделей тоже отвергается (канонизация резолвит `..`).
+        let traversal = models.join("..").join("secret.txt");
+        assert!(ensure_within_dir(&traversal, &models).await.is_err());
+        // Похожий по префиксу каталог-сосед не считается вложенным.
+        let sibling = base.path().join("models-evil");
+        std::fs::create_dir_all(&sibling).unwrap();
+        assert!(ensure_within_dir(&sibling, &models).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_ensure_within_dir_rejects_symlink_escape() {
+        let base = tempfile::tempdir().unwrap();
+        let models = base.path().join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let outside = base.path().join("secret.txt");
+        std::fs::write(&outside, "x").unwrap();
+        // Симлинк лежит внутри каталога моделей, но ведёт наружу → после канонизации отвергается.
+        let link = models.join("link.txt");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(ensure_within_dir(&link, &models).await.is_err());
+    }
+
+    #[test]
+    fn test_normalize_lexically_resolves_dot_and_dotdot() {
+        assert_eq!(
+            normalize_lexically(std::path::Path::new("/a/b/../c/./d")),
+            PathBuf::from("/a/c/d")
+        );
+        // `..` выше корня не выходит за корень.
+        assert_eq!(normalize_lexically(std::path::Path::new("/../a")), PathBuf::from("/a"));
+    }
+
+    #[tokio::test]
+    async fn test_ensure_download_dir_accepts_and_creates_inside_models() {
+        let base = tempfile::tempdir().unwrap();
+        let models = base.path().join("models");
+        let dest = models.join("gigaam-v3").join("nested");
+        let got = ensure_download_dir_within_models(&dest, &models).await.unwrap();
+        assert!(dest.is_dir(), "каталог внутри базы создаётся");
+        assert_eq!(got, std::fs::canonicalize(&dest).unwrap());
+        // `..` внутри базы нормализуется и не считается выходом.
+        let via_dotdot = models.join("gigaam-v3").join("..").join("other");
+        assert!(ensure_download_dir_within_models(&via_dotdot, &models).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_ensure_download_dir_rejects_outside_and_dotdot_without_creating() {
+        let base = tempfile::tempdir().unwrap();
+        let models = base.path().join("models");
+        std::fs::create_dir_all(&models).unwrap();
+
+        let outside = base.path().join("evil");
+        assert!(ensure_download_dir_within_models(&outside, &models).await.is_err());
+        assert!(!outside.exists(), "каталог вне базы не создаётся");
+
+        // `..`-выход: create_dir_all не должен успеть создать промежуточные каталоги.
+        let traversal = models.join("new").join("..").join("..").join("evil2");
+        assert!(ensure_download_dir_within_models(&traversal, &models).await.is_err());
+        assert!(!base.path().join("evil2").exists(), "..-выход не создаёт каталог");
+
+        // Похожий по префиксу каталог-сосед не считается вложенным.
+        let sibling = base.path().join("models-evil");
+        assert!(ensure_download_dir_within_models(&sibling, &models).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_ensure_download_dir_rejects_symlink_escape_without_creating() {
+        let base = tempfile::tempdir().unwrap();
+        let models = base.path().join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = models.join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        // Симлинк внутри базы ведёт наружу → подкаталог через него не создаётся.
+        assert!(
+            ensure_download_dir_within_models(&link.join("sub"), &models)
+                .await
+                .is_err()
+        );
+        assert!(!outside.join("sub").exists());
+    }
+
+    #[test]
+    fn test_registry_model_for_url_accepts_registry_url() {
+        let model = arcanaglyph_core::transcription_models::all()
+            .into_iter()
+            .next()
+            .expect("в реестре есть хотя бы одна доступная модель");
+        assert!(registry_model_for_url(model.id, model.download_url).is_ok());
+    }
+
+    #[test]
+    fn test_registry_model_for_url_rejects_foreign_url_and_unknown_model() {
+        let model = arcanaglyph_core::transcription_models::all()
+            .into_iter()
+            .next()
+            .expect("в реестре есть хотя бы одна доступная модель");
+        assert!(registry_model_for_url(model.id, "https://evil.example/model.bin").is_err());
+        assert!(registry_model_for_url("no-such-model-id", model.download_url).is_err());
     }
 }

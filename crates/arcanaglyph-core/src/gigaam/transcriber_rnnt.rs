@@ -13,16 +13,14 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-#[cfg(feature = "cuda")]
-use ort::execution_providers::CUDAExecutionProvider;
 use ort::session::Session;
-use ort::session::builder::GraphOptimizationLevel;
 use ort::value::TensorRef;
 
 use crate::error::ArcanaError;
-use crate::transcriber::Transcriber;
+use crate::transcriber::api::Transcriber;
+use crate::transcriber::ort_session;
 
-use super::mel;
+use super::{mel, session_opt_level};
 
 // Размерности из ONNX-графов (фиксированы экспортом istupakov).
 const ENC_DIM: usize = 768; // размер кадра энкодера
@@ -57,10 +55,11 @@ impl GigaAmRnntTranscriber {
 
         tracing::info!("Загрузка GigaAM v3 RNN-T из: {:?}", model_dir);
 
-        let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        let encoder = build_session(&encoder_path, n_threads)?;
-        let decoder = build_session(&decoder_path, n_threads)?;
-        let joint = build_session(&joint_path, n_threads)?;
+        let n_threads = ort_session::default_threads();
+        let opt_level = session_opt_level();
+        let encoder = ort_session::build_session(&encoder_path, opt_level, n_threads)?;
+        let decoder = ort_session::build_session(&decoder_path, opt_level, n_threads)?;
+        let joint = ort_session::build_session(&joint_path, opt_level, n_threads)?;
 
         let vocab_content = std::fs::read_to_string(&vocab_path)
             .map_err(|e| ArcanaError::ModelLoad(format!("Не удалось прочитать словарь: {}", e)))?;
@@ -86,34 +85,6 @@ impl GigaAmRnntTranscriber {
     }
 }
 
-/// Собирает ONNX Session с тем же выбором opt-level по backend, что и CTC-вариант.
-fn build_session(path: &Path, n_threads: usize) -> Result<Session, ArcanaError> {
-    #[allow(unused_mut)]
-    let mut builder = Session::builder()
-        .map_err(|e| ArcanaError::ModelLoad(format!("Ошибка создания ONNX Session builder: {}", e)))?;
-
-    #[cfg(feature = "cuda")]
-    {
-        builder = builder
-            .with_execution_providers([CUDAExecutionProvider::default().build()])
-            .map_err(|e| ArcanaError::ModelLoad(format!("Ошибка настройки CUDA EP: {}", e)))?;
-    }
-
-    // gigaam-system-ort (без AVX) — Disable; gigaam (Microsoft ORT, AVX) — Level3.
-    #[cfg(feature = "gigaam-system-ort")]
-    let opt_level = GraphOptimizationLevel::Disable;
-    #[cfg(all(feature = "gigaam", not(feature = "gigaam-system-ort")))]
-    let opt_level = GraphOptimizationLevel::Level3;
-
-    builder
-        .with_optimization_level(opt_level)
-        .map_err(|e| ArcanaError::ModelLoad(format!("Ошибка установки уровня оптимизации: {}", e)))?
-        .with_intra_threads(n_threads)
-        .map_err(|e| ArcanaError::ModelLoad(format!("Ошибка установки потоков: {}", e)))?
-        .commit_from_file(path)
-        .map_err(|e| ArcanaError::ModelLoad(format!("Не удалось загрузить ONNX-модель {}: {}", path.display(), e)))
-}
-
 impl Transcriber for GigaAmRnntTranscriber {
     fn transcribe(&self, samples: &[i16], sample_rate: u32) -> Result<String, ArcanaError> {
         // Общий вход GigaAM (препроцессинг + mel) — тот же, что у CTC.
@@ -131,10 +102,7 @@ impl Transcriber for GigaAmRnntTranscriber {
             let length_tensor = TensorRef::from_array_view(length.view())
                 .map_err(|e| ArcanaError::Recognizer(format!("Ошибка length-тензора: {}", e)))?;
 
-            let mut enc = self
-                .encoder
-                .lock()
-                .map_err(|e| ArcanaError::Internal(format!("Mutex отравлен: {}", e)))?;
+            let mut enc = self.encoder.lock().map_err(super::mutex_poisoned)?;
             let outputs = enc
                 .run(ort::inputs!["audio_signal" => audio_tensor, "length" => length_tensor])
                 .map_err(|e| ArcanaError::Recognizer(format!("Ошибка encoder inference: {}", e)))?;
@@ -165,14 +133,8 @@ impl GigaAmRnntTranscriber {
     /// Greedy transducer decode: по каждому кадру энкодера крутим decoder+joint,
     /// эмитим до MAX_TOKENS_PER_STEP не-blank токенов, обновляя LSTM-состояние.
     fn greedy_decode(&self, encoded: &[Vec<f32>]) -> Result<Vec<usize>, ArcanaError> {
-        let mut decoder = self
-            .decoder
-            .lock()
-            .map_err(|e| ArcanaError::Internal(format!("Mutex отравлен: {}", e)))?;
-        let mut joint = self
-            .joint
-            .lock()
-            .map_err(|e| ArcanaError::Internal(format!("Mutex отравлен: {}", e)))?;
+        let mut decoder = self.decoder.lock().map_err(super::mutex_poisoned)?;
+        let mut joint = self.joint.lock().map_err(super::mutex_poisoned)?;
 
         // blank = индекс токена "<blk>" в словаре (у v3 RNN-T это последняя строка,
         // индекс 1024; словарь включает blank, поэтому len = joint_out = 1025).
@@ -181,7 +143,7 @@ impl GigaAmRnntTranscriber {
         let blank_id = self
             .vocab
             .iter()
-            .position(|t| t == "<blk>")
+            .position(|t| t == super::BLANK_TOKEN)
             .unwrap_or(self.vocab.len().saturating_sub(1));
 
         // LSTM-состояние prediction-network инициализируем нулями.
@@ -306,7 +268,7 @@ fn run_joint(joint: &mut Session, enc_frame: &[f32], dec: &[f32]) -> Result<Vec<
 
 /// argmax по плоскому вектору логитов. Пустой вектор → индекс 0.
 fn argmax(logits: &[f32]) -> usize {
-    crate::decode::argmax_index(logits).unwrap_or(0)
+    crate::dsp::argmax_index(logits).unwrap_or(0)
 }
 
 /// Собирает текст из subword-токенов (SentencePiece: ▁ → пробел).
@@ -315,7 +277,7 @@ fn rnnt_tokens_to_text(token_ids: &[usize], vocab: &[String]) -> String {
     for &id in token_ids {
         if id < vocab.len() {
             let token = &vocab[id];
-            if token == "<blk>" || token == "<unk>" {
+            if token == super::BLANK_TOKEN || token == super::UNK_TOKEN {
                 continue;
             }
             text.push_str(token);

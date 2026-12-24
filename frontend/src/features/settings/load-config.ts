@@ -7,11 +7,14 @@
 import { invoke } from '../../shared/lib/tauri';
 import { i18n } from '../../shared/lib/i18n';
 import { setCustomSelectValue } from '../../shared/ui/custom-select';
-import { applyEngineAvailability, normalizePreload, updatePreloadLocks } from './engine-availability';
+import { applyEngineAvailability, ENGINE_WHISPER, normalizePreload, updatePreloadLocks } from './engine-availability';
 import { refreshMicDevice } from './mic-device';
 import { setHotkeyValue } from '../hotkey-config/hotkey-config';
 import { settingsState, type CpuFeatures, type SettingsConfigSnapshot } from './state';
 import { renderModelCards } from '../model-management/model-cards';
+
+// Дефолт VAD-тишины (сек), если backend не прислал значение.
+const DEFAULT_VAD_SILENCE_SECS = 15;
 
 // Picker позиции виджета: переставляет .active на нужную точку и обновляет data-value
 function setWidgetPositionPicker(pos: string): void {
@@ -45,7 +48,7 @@ export function buildSnapshot(cfg: any): SettingsConfigSnapshot {
     auto_type: cfg.auto_type,
     debug: cfg.debug,
     vad_enabled: cfg.vad_enabled !== false,
-    vad_silence_secs: cfg.vad_silence_secs || 15,
+    vad_silence_secs: cfg.vad_silence_secs || DEFAULT_VAD_SILENCE_SECS,
     remove_fillers: cfg.remove_fillers !== false,
     mic_gain: typeof cfg.mic_gain === 'number' ? cfg.mic_gain : 1.0,
     mic_gain_per_device: cfg.mic_gain_per_device && typeof cfg.mic_gain_per_device === 'object'
@@ -66,7 +69,7 @@ export function buildSnapshot(cfg: any): SettingsConfigSnapshot {
  *  конфиг хранит обобщённый transcriber="whisper" + whisper_model_path, поэтому нужный
  *  пункт определяем по имени файла модели. Чистая функция — тестируема без DOM. */
 export function resolveTranscriberDropdown(cfg: any): string {
-  if (cfg.transcriber !== 'whisper') return cfg.transcriber;
+  if (cfg.transcriber !== ENGINE_WHISPER) return cfg.transcriber;
   const path = (cfg.whisper_model_path || '').toLowerCase();
   return path.includes('tiny') ? 'whisper-tiny' : 'whisper-large';
 }
@@ -93,7 +96,7 @@ function fillGeneralFields(cfg: any): void {
   document.getElementById('s-auto-type')!.classList.toggle('on', cfg.auto_type);
   document.getElementById('s-debug')!.classList.toggle('on', cfg.debug);
   document.getElementById('s-vad-enabled')!.classList.toggle('on', cfg.vad_enabled !== false);
-  (document.getElementById('s-vad-silence') as HTMLInputElement).value = String(cfg.vad_silence_secs || 15);
+  (document.getElementById('s-vad-silence') as HTMLInputElement).value = String(cfg.vad_silence_secs || DEFAULT_VAD_SILENCE_SECS);
   document.getElementById('s-remove-fillers')!.classList.toggle('on', cfg.remove_fillers !== false);
 }
 
@@ -111,7 +114,7 @@ function fillPrivacyAndWidgetFields(cfg: any): void {
 function fillPreloadToggles(cfg: any): void {
   const preload: string[] = cfg.preload_models || [];
   document.getElementById('s-preload-vosk')!.classList.toggle('on', preload.includes('vosk') || cfg.transcriber === 'vosk');
-  document.getElementById('s-preload-whisper')!.classList.toggle('on', preload.includes('whisper') || cfg.transcriber === 'whisper');
+  document.getElementById('s-preload-whisper')!.classList.toggle('on', preload.includes(ENGINE_WHISPER) || cfg.transcriber === ENGINE_WHISPER);
   document.getElementById('s-preload-gigaam')!.classList.toggle('on', preload.includes('gigaam') || cfg.transcriber === 'gigaam');
   document.getElementById('s-preload-gigaam-rnnt')!.classList.toggle('on', preload.includes('gigaam-rnnt') || cfg.transcriber === 'gigaam-rnnt');
   document.getElementById('s-preload-qwen3asr')!.classList.toggle('on', preload.includes('qwen3asr') || cfg.transcriber === 'qwen3asr');

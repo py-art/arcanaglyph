@@ -5,12 +5,24 @@
 
 import type { TranscriberType } from '../config/types';
 
-export interface Model {
+/**
+ * Общее ядро описания модели транскрибации: идентификация и источник загрузки.
+ * Parameter Object для группы `(id, display_name, transcriber_type,
+ * download_url)`, которая раньше объявлялась отдельно в `Model` и `ModelDescriptor`.
+ */
+export interface ModelIdentity<T extends string = string> {
   id: string;
-  transcriber_type: TranscriberType;
   display_name: string;
-  size_mb?: number;
+  transcriber_type: T;
   download_url?: string;
+}
+
+/**
+ * Модель транскрибации в UI: идентичность движка, размер и флаги.
+ * `available` — модель есть в реестре текущей сборки, `active` — выбрана в конфиге.
+ */
+export interface Model extends ModelIdentity<TranscriberType> {
+  size_mb?: number;
   available: boolean;
   active?: boolean;
 }

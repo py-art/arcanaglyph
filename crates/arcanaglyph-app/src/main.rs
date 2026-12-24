@@ -160,7 +160,8 @@ fn install_signal_logger() {
             );
             flush_logs();
             // 128 + N — конвенциональный код выхода shell для смерти по сигналу.
-            std::process::exit(128 + signum);
+            const EXIT_CODE_SIGNAL_BASE: i32 = 128;
+            std::process::exit(EXIT_CODE_SIGNAL_BASE + signum);
         }
     });
     if let Err(e) = spawned {
@@ -365,17 +366,33 @@ fn handle_global_shortcut(
 }
 
 /// Обработчик оконных событий: перехватывает закрытие главного окна — прячет его
-/// вместо закрытия и сбрасывает флаг видимости. Вынесен из инлайн-замыкания `main`.
+/// вместо закрытия и сбрасывает флаг видимости; отдельно отслеживает фокус
+/// главного окна (`WindowEvent::Focused`) для решения о вставке текста.
+/// Вынесен из инлайн-замыкания `main`.
 fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
-    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-        api.prevent_close();
-        let _ = window.hide();
-        // Обновляем флаг видимости только для главного окна
-        if window.label() == "main"
-            && let Some(vis) = window.app_handle().try_state::<Arc<AtomicBool>>()
-        {
-            vis.store(false, Ordering::Relaxed);
+    match event {
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            // Скрытие окна — косметика: флаги сбрасываем в любом случае.
+            let _ = window.hide();
+            // Обновляем флаги только для главного окна
+            if window.label() == "main" {
+                if let Some(vis) = window.app_handle().try_state::<Arc<AtomicBool>>() {
+                    vis.store(false, Ordering::Relaxed);
+                }
+                if let Some(focus) = window.app_handle().try_state::<setup::WindowFocusFlag>() {
+                    focus.0.store(false, Ordering::Relaxed);
+                }
+            }
         }
+        tauri::WindowEvent::Focused(focused) => {
+            if window.label() == "main"
+                && let Some(flag) = window.app_handle().try_state::<setup::WindowFocusFlag>()
+            {
+                flag.0.store(*focused, Ordering::Relaxed);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -397,11 +414,29 @@ fn main() {
     // Конфиг + авто-fallback STT-движка на старте (единый toast в UI при fallback'е).
     let (config, engine_fallback) = load_startup_config();
 
-    let hotkey = config.hotkey.clone();
-    let hotkey_pause = config.hotkey_pause.clone();
-    let (trigger_shortcut, pause_shortcut) = parse_shortcuts(&hotkey, &hotkey_pause);
+    let (trigger_shortcut, pause_shortcut) = parse_shortcuts(&config.hotkey, &config.hotkey_pause);
 
-    let run_result = tauri::Builder::default()
+    let run_result =
+        build_tauri_app(trigger_shortcut, pause_shortcut, config, engine_fallback).run(tauri::generate_context!());
+    // Штатный выход из event-loop (трей «Выход», апдейтер): флашим лог перед концом
+    // процесса. При ошибке запуска — логируем её (panic-hook бы тоже поймал, но так
+    // причина попадёт в файл до флаша).
+    if let Err(e) = run_result {
+        tracing::error!("Ошибка запуска/работы Tauri: {e}");
+    }
+    flush_logs();
+}
+
+/// Собирает Tauri-приложение: плагины (single-instance, dialog, global-shortcut
+/// с обработчиком), setup-стадию, IPC-команды и оконный обработчик. Вынесено из
+/// `main`, чтобы точка входа читалась как последовательность этапов запуска.
+fn build_tauri_app(
+    trigger_shortcut: Arc<Option<tauri_plugin_global_shortcut::Shortcut>>,
+    pause_shortcut: Arc<Option<tauri_plugin_global_shortcut::Shortcut>>,
+    config: CoreConfig,
+    engine_fallback: Option<(String, String)>,
+) -> tauri::Builder<tauri::Wry> {
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // Второй экземпляр — показываем окно первого
             tray::show_window(app);
@@ -418,63 +453,65 @@ fn main() {
                 })
                 .build(),
         )
-        .setup(move |app| setup::run_setup(app, hotkey, hotkey_pause, config, engine_fallback))
-        .invoke_handler(tauri::generate_handler![
-            commands::trigger,
-            commands::pause,
-            commands::cancel_transcription,
-            commands::active_supports_cancel,
-            commands::get_audio_level,
-            commands::is_recording,
-            commands::is_paused,
-            commands::is_model_loaded,
-            commands::get_loaded_models,
-            commands::get_compiled_engines,
-            commands::get_cpu_features,
-            commands::get_default_input_device_name,
-            models::registry::get_models,
-            models::registry::download_model,
-            models::registry::delete_model,
-            commands::is_wayland,
-            commands::is_gnome,
-            commands::check_portal_grant_needed,
-            commands::grant_portal_now,
-            commands::get_app_version,
-            commands::check_updates_now,
-            commands::dismiss_update,
-            commands::open_release_notes,
-            commands::apply_update,
-            commands::clear_update_applying,
-            commands::get_update_applying,
-            commands::update_install_ready,
-            commands::restart_app,
-            commands::widget_extension_status,
-            commands::install_widget_extension,
-            commands::disable_widget_extension,
-            commands::request_logout,
-            commands::check_hotkey_conflict,
-            commands::register_gnome_hotkeys,
-            commands::hide_window,
-            commands::load_config,
-            commands::save_config,
-            commands::set_history_filter,
-            commands::set_language,
-            commands::get_history,
-            commands::delete_history_entry,
-            commands::clear_history,
-            commands::export_history,
-            commands::retranscribe,
-            commands::get_audio_data,
-        ])
-        .on_window_event(handle_window_event)
-        .run(tauri::generate_context!());
-    // Штатный выход из event-loop (трей «Выход», апдейтер): флашим лог перед концом
-    // процесса. При ошибке запуска — логируем её (panic-hook бы тоже поймал, но так
-    // причина попадёт в файл до флаша).
-    if let Err(e) = run_result {
-        tracing::error!("Ошибка запуска/работы Tauri: {e}");
-    }
-    flush_logs();
+        .setup(move |app| {
+            let hotkey = config.hotkey.clone();
+            let hotkey_pause = config.hotkey_pause.clone();
+            setup::run_setup(app, hotkey, hotkey_pause, config, engine_fallback)
+        });
+    register_ipc_commands(builder).on_window_event(handle_window_event)
+}
+
+/// Регистрирует IPC-команды, доступные фронтенду. Список декларативный: вынесен
+/// из `build_tauri_app`, чтобы конфигурация приложения и перечень команд читались
+/// отдельно.
+fn register_ipc_commands(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
+    builder.invoke_handler(tauri::generate_handler![
+        commands::trigger,
+        commands::pause,
+        commands::cancel_transcription,
+        commands::active_supports_cancel,
+        commands::get_audio_level,
+        commands::is_recording,
+        commands::is_paused,
+        commands::is_model_loaded,
+        commands::get_loaded_models,
+        commands::get_compiled_engines,
+        commands::get_cpu_features,
+        commands::get_default_input_device_name,
+        models::registry::get_models,
+        models::registry::download_model,
+        models::registry::delete_model,
+        commands::is_wayland,
+        commands::is_gnome,
+        commands::check_portal_grant_needed,
+        commands::grant_portal_now,
+        commands::get_app_version,
+        commands::check_updates_now,
+        commands::dismiss_update,
+        commands::open_release_notes,
+        commands::apply_update,
+        commands::clear_update_applying,
+        commands::get_update_applying,
+        commands::update_install_ready,
+        commands::restart_app,
+        commands::widget_extension_status,
+        commands::install_widget_extension,
+        commands::disable_widget_extension,
+        commands::request_logout,
+        commands::check_hotkey_conflict,
+        commands::register_gnome_hotkeys,
+        commands::hide_window,
+        commands::load_config,
+        commands::save_config,
+        commands::set_history_filter,
+        commands::set_language,
+        commands::get_history,
+        commands::delete_history_entry,
+        commands::clear_history,
+        commands::export_history,
+        commands::retranscribe,
+        commands::get_audio_data,
+    ])
 }
 
 #[cfg(test)]

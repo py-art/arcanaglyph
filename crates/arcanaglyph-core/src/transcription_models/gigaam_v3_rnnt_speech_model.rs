@@ -13,6 +13,8 @@
 
 use super::SpeechModelInfo;
 
+/// Метаданные GigaAM v3 E2E RNN-T для реестра моделей: id, имя, URL энкодера,
+/// extra-файлы (decoder, joint, словарь) и порог размера главного файла.
 pub static MODEL: SpeechModelInfo = SpeechModelInfo {
     id: "gigaam-v3-e2e-rnnt",
     display_name: "GigaAM v3 E2E RNN-T",

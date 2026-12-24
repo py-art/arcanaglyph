@@ -10,6 +10,18 @@ import { showToast } from '../../shared/ui/toast';
 
 const STORAGE_KEY = 'portalBannerDismissed';
 
+// CSS-класс показа баннера.
+const CLASS_VISIBLE = 'visible';
+
+// Длительности toast-уведомлений (мс).
+const TOAST_MS_SHORT = 3000;
+const TOAST_MS_ERROR = 5000;
+
+/**
+ * Показывает однократный баннер на Wayland-сессии без сохранённого
+ * restore_token и вешает кнопки «Дать разрешение»/закрыть. После выдачи
+ * разрешения баннер больше не появляется.
+ */
 export async function mountPortalBanner(): Promise<void> {
   if (localStorage.getItem(STORAGE_KEY) === '1') return;
 
@@ -26,25 +38,25 @@ export async function mountPortalBanner(): Promise<void> {
   const closeBtn = document.getElementById('portal-banner-close');
   if (!banner || !grantBtn || !closeBtn) return;
 
-  banner.classList.add('visible');
+  banner.classList.add(CLASS_VISIBLE);
 
   grantBtn.addEventListener('click', async () => {
     (grantBtn as HTMLButtonElement).disabled = true;
     grantBtn.textContent = 'Запрос...';
     try {
       await invoke('grant_portal_now');
-      banner.classList.remove('visible');
+      banner.classList.remove(CLASS_VISIBLE);
       localStorage.setItem(STORAGE_KEY, '1');
-      showToast('Разрешение получено', 'success', 3000);
+      showToast('Разрешение получено', 'success', TOAST_MS_SHORT);
     } catch (e) {
       (grantBtn as HTMLButtonElement).disabled = false;
       grantBtn.textContent = 'Повторить';
-      showToast('Не удалось получить разрешение: ' + e, 'error', 5000);
+      showToast('Не удалось получить разрешение: ' + e, 'error', TOAST_MS_ERROR);
     }
   });
 
   closeBtn.addEventListener('click', () => {
-    banner.classList.remove('visible');
+    banner.classList.remove(CLASS_VISIBLE);
     localStorage.setItem(STORAGE_KEY, '1');
   });
 }

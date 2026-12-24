@@ -21,6 +21,11 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::broadcast;
 
+/// Метка окна виджета записи (совпадает с меткой в `tauri.conf.json`).
+const WIDGET_WINDOW_LABEL: &str = "widget";
+/// Задержка перед первой проверкой обновлений, секунды (даём engine догрузиться).
+const UPDATE_CHECK_INITIAL_DELAY_SECS: u64 = 60;
+
 /// Маппит событие движка в `(имя Tauri-события, JSON-payload)` для emit во frontend.
 /// `None` — событие не транслируется напрямую (`RequestFocus` обрабатывается в loop'е
 /// через `show_window`). `Error` отдаёт типизированный `ApiError` (`{ kind, message,
@@ -64,6 +69,7 @@ pub async fn run_engine_event_loop(
                     continue;
                 }
                 if let Some((event_name, payload)) = engine_event_to_emit(&event) {
+                    // UI-событие best-effort: Err = нет окна/подписчика, не ошибка.
                     let _ = app_handle.emit(event_name, payload);
                 }
             }
@@ -82,34 +88,34 @@ pub async fn run_engine_event_loop(
 fn update_tray_and_widget(app_handle: &AppHandle, engine_state: &EngineState, event: &EngineEvent) {
     match event {
         EngineEvent::RecordingStarted | EngineEvent::RecordingResumed => {
-            tray::set_tray_text(app_handle, "Остановить запись");
-            tray::set_tray_recording(app_handle, true);
+            tray::set_tray_status(app_handle, "Остановить запись", tray::TrayState::Recording);
             // Показываем виджет записи (если включён в настройках)
             if engine_state.get().is_some_and(|e| e.show_widget())
-                && let Some(w) = app_handle.get_webview_window("widget")
+                && let Some(w) = app_handle.get_webview_window(WIDGET_WINDOW_LABEL)
             {
+                // Косметика UI: ошибка показа виджета не влияет на запись.
+                // Фокус виджету не отдаём: он индикатор, и перехват фокуса
+                // увёл бы авто-вставку из целевого приложения в наш виджет.
                 let _ = w.show();
-                let _ = w.set_focus();
             }
         }
         EngineEvent::RecordingPaused => {
-            tray::set_tray_text(app_handle, "Продолжить запись");
-            tray::set_tray_state(app_handle, tray::TrayState::Paused);
+            tray::set_tray_status(app_handle, "Продолжить запись", tray::TrayState::Paused);
             // Виджет остаётся видимым при паузе
         }
         EngineEvent::Transcribing => {
-            tray::set_tray_text(app_handle, "Транскрибация...");
-            tray::set_tray_recording(app_handle, false);
+            tray::set_tray_status(app_handle, "Транскрибация...", tray::TrayState::Idle);
             // Скрываем виджет — запись окончена
-            if let Some(w) = app_handle.get_webview_window("widget") {
+            if let Some(w) = app_handle.get_webview_window(WIDGET_WINDOW_LABEL) {
+                // Косметика UI: скрытие виджета best-effort.
                 let _ = w.hide();
             }
         }
         EngineEvent::FinishedProcessing => {
-            tray::set_tray_text(app_handle, "Начать запись");
-            tray::set_tray_recording(app_handle, false);
+            tray::set_tray_status(app_handle, "Начать запись", tray::TrayState::Idle);
             // Скрываем виджет (страховка)
-            if let Some(w) = app_handle.get_webview_window("widget") {
+            if let Some(w) = app_handle.get_webview_window(WIDGET_WINDOW_LABEL) {
+                // Косметика UI: скрытие виджета best-effort.
                 let _ = w.hide();
             }
         }
@@ -143,7 +149,7 @@ fn update_check_due(last_check_at: Option<i64>, now: i64, force: bool) -> bool {
 /// раз в 24ч в loop'е под гейтом. На сетевых ошибках — exponential backoff до 7 дней.
 pub fn spawn_update_checker(app_handle: AppHandle, history_db: Arc<HistoryDB>) {
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(UPDATE_CHECK_INITIAL_DELAY_SECS)).await;
         let mut backoff = std::time::Duration::from_secs(SECONDS_PER_DAY);
         // Первый прогон после старта обходит throttle (см. update_check_due).
         let mut force_check = true;
@@ -158,6 +164,7 @@ pub fn spawn_update_checker(app_handle: AppHandle, history_db: Arc<HistoryDB>) {
                 match updater::check_for_update(&history_db, false).await {
                     Ok(Some(info)) => {
                         tracing::info!("Update available: {}", info.latest_version);
+                        // UI-событие best-effort: баннер появится на следующей проверке.
                         let _ = app_handle.emit("update://available", info);
                         backoff = std::time::Duration::from_secs(SECONDS_PER_DAY);
                     }
@@ -198,8 +205,10 @@ pub fn spawn_trigger_listener(engine_state: EngineState) {
         // файл уже существует (например, после некорректного завершения прошлой
         // копии). single-instance гарантирует, что второго слушателя нет.
         if let Some(parent) = path.parent() {
+            // Ошибку не логируем отдельно: bind ниже вернёт её с контекстом.
             let _ = tokio::fs::create_dir_all(parent).await;
         }
+        // Снимаем устаревший сокет; если он остался, bind ниже сообщит об этом.
         let _ = tokio::fs::remove_file(&path).await;
         let socket = match tokio::net::UnixDatagram::bind(&path) {
             Ok(s) => s,
@@ -208,7 +217,9 @@ pub fn spawn_trigger_listener(engine_state: EngineState) {
                 return;
             }
         };
-        let mut buf = [0u8; 1024];
+        // Размер буфера под одну датаграмму команды триггера.
+        const RECV_BUF_SIZE: usize = 1024;
+        let mut buf = [0u8; RECV_BUF_SIZE];
         tracing::info!("Слушаю IPC-триггеры на {}", path.display());
         loop {
             if let Ok(n) = socket.recv(&mut buf).await

@@ -6,6 +6,6 @@ Comment=Голосовой ввод текста — Vosk, Whisper, GigaAM, Qwen
 Exec=arcanaglyph
 Icon=arcanaglyph
 Terminal=false
-Categories=Utility;Audio;Accessibility;
+Categories=AudioVideo;Audio;Accessibility;
 Keywords=voice;speech;transcription;stt;dictation;
 StartupWMClass=arcanaglyph

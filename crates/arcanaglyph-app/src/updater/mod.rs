@@ -1,7 +1,8 @@
 // crates/arcanaglyph-app/src/updater/mod.rs
 //
 // Авто-обновления ArcanaGlyph: фоновая проверка GitHub Releases,
-// баннер «Доступно обновление» в UI, запуск install.sh в spawned-терминале.
+// баннер «Доступно обновление» в UI, безопасная установка скачанного
+// артефакта с проверкой SHA-256 (без sudo и без install.sh из main).
 //
 // Persistence — через существующий HistoryDB::set_setting/get_setting
 // (ключ "update_state", значение — JSON UpdateState). То же самое
@@ -14,16 +15,18 @@
 //
 // Модуль разбит на подмодули по концернам (символы реэкспортированы, чтобы
 // путь `updater::*` для внешних потребителей не менялся):
-//   version.rs — разбор/сравнение версий (parse_release_tag, is_newer)
-//   asset.rs   — отбор устанавливаемого asset'а под платформу (.deb/.exe)
-//   state.rs   — UpdateState persistence + флаги dismissed/applying
+//   version.rs — APP_VERSION + разбор/сравнение версий (parse_release_tag, is_newer)
+//   asset.rs   — отбор устанавливаемого asset'а под платформу (.deb/.AppImage/.exe)
+//   install.rs — проверка SHA-256 и безопасное скачивание артефактов (Linux/Windows)
+//   state.rs   — UpdateState/UpdateInfo persistence + флаги dismissed/applying
 // Здесь остаётся HTTP-оркестрация: fetch_latest_release + check_for_update.
 
 use arcanaglyph_core::error::ArcanaError;
 use arcanaglyph_core::history::HistoryDB;
-use serde::{Deserialize, Serialize};
 
 mod asset;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) mod install;
 mod state;
 mod version;
 
@@ -33,14 +36,14 @@ pub use version::*;
 
 use self::state::pending_info_from_state;
 
-pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-// На Windows/macOS in-app установка через install.sh не используется (apply_update
-// открывает страницу релиза), поэтому константа там «мёртвая» — глушим warning.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub const INSTALL_URL: &str = "https://github.com/py-art/arcanaglyph/raw/main/install.sh";
-
 const RELEASES_API: &str = "https://api.github.com/repos/py-art/arcanaglyph/releases/latest";
 const CHECK_TIMEOUT_SECS: u64 = 10;
+/// HTTP-статус 304 Not Modified — ETag не изменился, тело ответа пустое.
+const HTTP_NOT_MODIFIED: u16 = 304;
+/// Значение Cache-Control/Pragma для обхода залипшего CDN-кэша.
+const NO_CACHE: &str = "no-cache";
+/// Условный заголовок ETag-кэша GitHub Releases API.
+const IF_NONE_MATCH: &str = "If-None-Match";
 
 /// Навешивает на GET-запрос к GitHub Releases API общие заголовки + cache-buster.
 /// Cache-buster (уникальный query `_` + `no-cache` заголовки): GitHub-CDN edge и
@@ -53,16 +56,8 @@ pub(super) fn with_github_cache_bust(req: reqwest::RequestBuilder) -> reqwest::R
     req.query(&[("_", unix_now().to_string())])
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
-        .header("Cache-Control", "no-cache")
-        .header("Pragma", "no-cache")
-}
-
-/// Информация о доступном обновлении, отдаётся фронту через `app.emit`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UpdateInfo {
-    pub latest_version: String,
-    pub release_url: String,
-    pub published_at: String,
+        .header("Cache-Control", NO_CACHE)
+        .header("Pragma", NO_CACHE)
 }
 
 /// Результат запроса к GitHub Releases API. Разделяет три состояния,
@@ -90,28 +85,9 @@ pub enum ReleaseFetch {
 /// - `Ok(ReleaseFetch::NotModified)` — 304 Not Modified.
 /// - `Err(_)` — сетевая/HTTP ошибка. Caller применяет exponential backoff.
 pub async fn fetch_latest_release(etag: Option<&str>) -> Result<ReleaseFetch, ArcanaError> {
-    // User-Agent обязателен (его проставляет build_http_client): без него
-    // GitHub возвращает 403 + "Request forbidden by administrative rules".
-    let client = crate::net::build_http_client(CHECK_TIMEOUT_SECS)?;
-
-    let mut req = with_github_cache_bust(client.get(RELEASES_API));
-
-    if let Some(etag) = etag {
-        req = req.header("If-None-Match", etag);
-    }
-
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| ArcanaError::Internal(format!("update fetch: {}", e)))?;
-
-    let status = resp.status();
-    if status.as_u16() == 304 {
+    let Some(resp) = fetch_release_response(etag).await? else {
         return Ok(ReleaseFetch::NotModified);
-    }
-    if !status.is_success() {
-        return Err(ArcanaError::Internal(format!("GitHub API status {}", status.as_u16())));
-    }
+    };
 
     let new_etag = resp
         .headers()
@@ -119,15 +95,11 @@ pub async fn fetch_latest_release(etag: Option<&str>) -> Result<ReleaseFetch, Ar
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    // reqwest у нас собран с features = ["stream"] без "json", поэтому
-    // парсим вручную через text() + serde_json. Не добавляем "json"
-    // фичу — она тянет лишние deps (mime).
     let text = resp
         .text()
         .await
         .map_err(|e| ArcanaError::Internal(format!("GitHub API read: {}", e)))?;
-    let body: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| ArcanaError::Internal(format!("GitHub API parse: {}", e)))?;
+    let body = parse_release_body(&text)?;
 
     let tag_name = body.get("tag_name").and_then(|v| v.as_str()).unwrap_or_default();
 
@@ -137,18 +109,6 @@ pub async fn fetch_latest_release(etag: Option<&str>) -> Result<ReleaseFetch, Ar
         return Ok(ReleaseFetch::Unavailable { etag: new_etag });
     }
 
-    let release_url = body
-        .get("html_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let published_at = body
-        .get("published_at")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let latest_version = tag_name.strip_prefix('v').unwrap_or(tag_name).to_string();
-
     // Ключевая проверка: показываем обновление ТОЛЬКО когда в релизе уже
     // лежит готовый asset под текущую платформу (.deb/.exe). Иначе релиз
     // опубликован, но CI ещё собирает пакеты (см. `release_has_installable_asset`).
@@ -157,13 +117,67 @@ pub async fn fetch_latest_release(etag: Option<&str>) -> Result<ReleaseFetch, Ar
     }
 
     Ok(ReleaseFetch::Available {
-        info: UpdateInfo {
-            latest_version,
-            release_url,
-            published_at,
-        },
+        info: update_info_from_body(&body, tag_name),
         etag: new_etag,
     })
+}
+
+/// Отправляет запрос к GitHub Releases API и отсеивает неинформативные ответы:
+/// `Ok(None)` — 304 Not Modified, `Ok(Some(resp))` — успешный ответ,
+/// `Err` — сеть/HTTP-статус.
+async fn fetch_release_response(etag: Option<&str>) -> Result<Option<reqwest::Response>, ArcanaError> {
+    let req = build_release_request(etag)?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| ArcanaError::Internal(format!("update fetch: {}", e)))?;
+
+    let status = resp.status();
+    if status.as_u16() == HTTP_NOT_MODIFIED {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(ArcanaError::Internal(format!("GitHub API status {}", status.as_u16())));
+    }
+    Ok(Some(resp))
+}
+
+/// Собирает GET-запрос к GitHub Releases API: HTTP-клиент с таймаутом, общие
+/// заголовки/cache-buster и условный `If-None-Match` при наличии ETag.
+fn build_release_request(etag: Option<&str>) -> Result<reqwest::RequestBuilder, ArcanaError> {
+    // User-Agent обязателен (его проставляет build_http_client): без него
+    // GitHub возвращает 403 + "Request forbidden by administrative rules".
+    let client = crate::net::build_http_client(CHECK_TIMEOUT_SECS)?;
+    let req = with_github_cache_bust(client.get(RELEASES_API));
+    Ok(match etag {
+        Some(etag) => req.header(IF_NONE_MATCH, etag),
+        None => req,
+    })
+}
+
+/// Парсит тело ответа GitHub Releases API. reqwest у нас собран с
+/// features = ["stream"] без "json", поэтому JSON разбираем вручную через
+/// serde_json. Не добавляем "json" фичу — она тянет лишние deps (mime).
+fn parse_release_body(text: &str) -> Result<serde_json::Value, ArcanaError> {
+    serde_json::from_str(text).map_err(|e| ArcanaError::Internal(format!("GitHub API parse: {}", e)))
+}
+
+/// Достаёт из тела релиза поля для `UpdateInfo`: URL релиза, дату публикации
+/// и версию без префикса `v`.
+fn update_info_from_body(body: &serde_json::Value, tag_name: &str) -> UpdateInfo {
+    UpdateInfo {
+        latest_version: tag_name.strip_prefix('v').unwrap_or(tag_name).to_string(),
+        release_url: body
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        published_at: body
+            .get("published_at")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+    }
 }
 
 /// Полный цикл проверки: GitHub fetch → state update → возврат
@@ -220,4 +234,35 @@ pub async fn check_for_update(db: &HistoryDB, force: bool) -> Result<Option<Upda
             && state.dismissed_version.as_deref() != Some(i.latest_version.as_str())
             && state.applying_version.as_deref() != Some(i.latest_version.as_str())
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cache-buster навешивает уникальный query `_` и no-cache-заголовки, но не
+    /// ломает ETag-путь: `If-None-Match`, выставленный caller'ом, остаётся в
+    /// запросе (GitHub считает ETag по ресурсу и query `_` игнорирует).
+    #[test]
+    fn github_cache_bust_adds_query_and_headers_keeping_etag() {
+        let req = with_github_cache_bust(
+            reqwest::Client::new().get("https://api.github.com/repos/py-art/arcanaglyph/releases/latest"),
+        )
+        .header("If-None-Match", "W/\"etag-1\"")
+        .build()
+        .expect("request строится без сети");
+
+        let query = req.url().query().expect("query с cache-buster");
+        assert!(
+            query.starts_with("_=") && query.len() > 2,
+            "ожидали непустой `_`-параметр, получили: {query}"
+        );
+
+        let header = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
+        assert_eq!(header("Accept"), Some("application/vnd.github+json"));
+        assert_eq!(header("X-GitHub-Api-Version"), Some("2022-11-28"));
+        assert_eq!(header("Cache-Control"), Some("no-cache"));
+        assert_eq!(header("Pragma"), Some("no-cache"));
+        assert_eq!(header("If-None-Match"), Some("W/\"etag-1\""), "ETag не должен теряться");
+    }
 }

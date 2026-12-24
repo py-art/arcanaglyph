@@ -8,12 +8,17 @@
 const TARGET_SAMPLE_RATE: u32 = 16_000;
 /// Делитель нормализации i16 → f32 в [-1.0, 1.0] (полный размах = 2^15).
 const I16_MAX: f32 = 32_768.0;
+/// Миллисекунд в секунде — перевод длительностей аудио в мс.
+const MS_PER_SEC: usize = 1000;
+/// Длина RMS-блока при поиске тишины, мс.
+const SILENCE_BLOCK_MS: usize = 100;
+/// RMS-порог тишины: блоки с меньшим RMS считаются тишиной.
+const SILENCE_RMS_THRESHOLD: f64 = 50.0;
 
 /// Обрезает тишину с обеих сторон аудио.
 /// Whisper/GigaAM галлюцинируют на тихих участках, а короткое аудио = быстрее транскрибация.
 fn trim_silence(samples: &[i16], sample_rate: u32) -> &[i16] {
-    let block_size = sample_rate as usize / 10; // 100 мс блоки
-    let threshold: f64 = 50.0; // RMS порог (тишина < 50)
+    let block_size = sample_rate as usize * SILENCE_BLOCK_MS / MS_PER_SEC; // 100 мс блоки
     let padding = sample_rate as usize / 5; // 200 мс отступ для естественного затухания
 
     if samples.len() < block_size {
@@ -27,7 +32,7 @@ fn trim_silence(samples: &[i16], sample_rate: u32) -> &[i16] {
         let block = &samples[pos..pos + block_size];
         let sum_sq: f64 = block.iter().map(|&s| (s as f64) * (s as f64)).sum();
         let rms = (sum_sq / block.len() as f64).sqrt();
-        if rms > threshold {
+        if rms > SILENCE_RMS_THRESHOLD {
             start = pos;
             break;
         }
@@ -42,7 +47,7 @@ fn trim_silence(samples: &[i16], sample_rate: u32) -> &[i16] {
         let block = &samples[pos..pos + block_size];
         let sum_sq: f64 = block.iter().map(|&s| (s as f64) * (s as f64)).sum();
         let rms = (sum_sq / block.len() as f64).sqrt();
-        if rms > threshold {
+        if rms > SILENCE_RMS_THRESHOLD {
             end = pos + block_size;
             break;
         }
@@ -56,8 +61,8 @@ fn trim_silence(samples: &[i16], sample_rate: u32) -> &[i16] {
         return samples;
     }
 
-    let trimmed_duration_ms = (end - start) * 1000 / sample_rate as usize;
-    let original_duration_ms = samples.len() * 1000 / sample_rate as usize;
+    let trimmed_duration_ms = (end - start) * MS_PER_SEC / sample_rate as usize;
+    let original_duration_ms = samples.len() * MS_PER_SEC / sample_rate as usize;
     if trimmed_duration_ms < original_duration_ms {
         tracing::info!(
             "Обрезка тишины: {}мс → {}мс (убрано {}мс)",

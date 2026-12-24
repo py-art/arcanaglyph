@@ -8,6 +8,26 @@
 
 import { beforeEach, vi } from 'vitest';
 
+// Node 26 объявляет экспериментальный globalThis.localStorage: без
+// --localstorage-file он undefined и перекрывает jsdom-реализацию, из-за чего
+// тесты видят undefined вместо хранилища. Подставляем in-memory stub.
+if (typeof localStorage === 'undefined') {
+  const store = new Map<string, string>();
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      clear: () => store.clear(),
+      getItem: (k: string) => store.get(k) ?? null,
+      key: (i: number) => [...store.keys()][i] ?? null,
+      get length() {
+        return store.size;
+      },
+      removeItem: (k: string) => void store.delete(k),
+      setItem: (k: string, v: string) => void store.set(k, String(v)),
+    },
+  });
+}
+
 const invokeMock = vi.fn();
 const listenMock = vi.fn(async () => () => {});
 

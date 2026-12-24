@@ -6,16 +6,16 @@
 // что вызывающий код (Tauri-spawn и команда `download_model`) ожидает
 // именно `Result<_, String>`.
 
-use super::installed::is_model_installed;
+use super::installed::{config_model_path, is_model_installed};
 use arcanaglyph_core::CoreConfig;
 
 /// Контекст пакетной загрузки одной модели: инварианты, общие для главного файла
 /// и всех extra-файлов (одинаковы во всех вызовах `download_file` в пределах модели).
 /// Собирается один раз перед скачиванием и прокидывается в каждый вызов —
 /// снимает повторную передачу `model_id`/`total_files`/`app` на каждом файле.
-pub(crate) struct DownloadCtx<'a> {
+pub(crate) struct DownloadCtx<'a, R: tauri::Runtime = tauri::Wry> {
     /// Хендл приложения для эмита `download://progress`.
-    pub app: &'a tauri::AppHandle,
+    pub app: &'a tauri::AppHandle<R>,
     /// Идентификатор модели (в payload прогресса).
     pub model_id: &'a str,
     /// Всего файлов в загрузке модели (для индикатора `[idx/total]`).
@@ -35,8 +35,8 @@ pub(crate) struct DownloadCtx<'a> {
 /// изменении процента. Возвращает число фактически скачанных байт (для последующей
 /// валидации размера). Вынесено из `download_file` — держит его цикл-скачивание отдельно
 /// от setup/flush/rename.
-async fn stream_to_file(
-    ctx: &DownloadCtx<'_>,
+async fn stream_to_file<R: tauri::Runtime>(
+    ctx: &DownloadCtx<'_, R>,
     response: reqwest::Response,
     file: &mut tokio::fs::File,
     filename: &str,
@@ -60,6 +60,7 @@ async fn stream_to_file(
         let progress_pct = (downloaded * 100).checked_div(total_size).unwrap_or(0);
         if progress_pct != last_progress {
             last_progress = progress_pct;
+            // Прогресс-бар best-effort: сбой emit не должен прерывать скачивание.
             let _ = ctx.app.emit(
                 "download://progress",
                 serde_json::json!({
@@ -77,14 +78,15 @@ async fn stream_to_file(
     Ok(downloaded)
 }
 
-pub(crate) async fn download_file(
-    ctx: &DownloadCtx<'_>,
+pub(crate) async fn download_file<R: tauri::Runtime>(
+    ctx: &DownloadCtx<'_, R>,
     url: &str,
     dest: &std::path::Path,
     file_idx: usize,
     min_size: Option<u64>,
 ) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
+        // Ошибку не логируем отдельно: создание файла ниже вернёт её с контекстом.
         let _ = tokio::fs::create_dir_all(parent).await;
     }
 
@@ -160,14 +162,15 @@ pub(crate) async fn download_file(
 /// Удаляются только частично распакованные артефакты (всё в `expected_dir` КРОМЕ самого
 /// архива). На следующий клик «Скачать» вызывающий код пропустит download_file
 /// (увидит валидный zip на диске) и сразу попробует распаковать заново.
-pub(crate) async fn extract_zip_into_model_dir(
+pub(crate) async fn extract_zip_into_model_dir<R: tauri::Runtime>(
     zip_path: &std::path::Path,
     expected_dir: &std::path::Path,
     model_id: &str,
-    app: &tauri::AppHandle,
+    app: &tauri::AppHandle<R>,
 ) -> Result<(), String> {
     use tauri::Emitter;
 
+    // UI-уведомление best-effort: сбой emit не должен прерывать распаковку.
     let _ = app.emit("download://extracting", serde_json::json!({ "model_id": model_id }));
 
     // Распаковка идёт в РОДИТЕЛЯ expected_dir, не в родителя zip_path. Подробности — в
@@ -199,14 +202,15 @@ pub(crate) async fn extract_zip_into_model_dir(
     .map_err(|e| format!("spawn_blocking join: {}", e))?;
 
     if let Err(e) = extract_res {
-        cleanup_extraction_artifacts(zip_path, expected_dir);
+        cleanup_extraction_artifacts(zip_path, expected_dir).await;
         return Err(e);
     }
 
     // Sanity-check: alphacephei Vosk-zip кладёт `conf/` рядом с `am/graph/...`.
     // Тот же чек используется в is_model_installed для vosk.
-    if !expected_dir.join("conf").exists() {
-        cleanup_extraction_artifacts(zip_path, expected_dir);
+    // try_exists вместо Path::exists: синхронный stat в async-контексте блокирует реактор.
+    if !tokio::fs::try_exists(expected_dir.join("conf")).await.unwrap_or(false) {
+        cleanup_extraction_artifacts(zip_path, expected_dir).await;
         return Err(format!(
             "после распаковки нет {}/conf — структура архива не та, что ожидалась",
             expected_dir.display()
@@ -228,20 +232,23 @@ pub(crate) async fn extract_zip_into_model_dir(
 /// частично созданные подпапки/файлы убираются, а архив сохраняется для retry без
 /// повторной загрузки 1.8 ГБ. zip_path в нашей раскладке всегда лежит ВНУТРИ model_dir,
 /// так что итерируем содержимое и пропускаем zip по имени файла.
-fn cleanup_extraction_artifacts(zip_path: &std::path::Path, model_dir: &std::path::Path) {
+async fn cleanup_extraction_artifacts(zip_path: &std::path::Path, model_dir: &std::path::Path) {
     let zip_name = zip_path.file_name();
-    let Ok(entries) = std::fs::read_dir(model_dir) else {
+    let Ok(mut entries) = tokio::fs::read_dir(model_dir).await else {
         return;
     };
-    for entry in entries.flatten() {
+    while let Ok(Some(entry)) = entries.next_entry().await {
         if Some(entry.file_name().as_os_str()) == zip_name {
             continue; // не трогаем сам архив
         }
         let path = entry.path();
-        let _ = if path.is_dir() {
-            std::fs::remove_dir_all(&path)
+        // metadata (а не file_type) — чтобы сохранить прежнюю семантику Path::is_dir:
+        // она следует по симлинкам.
+        let is_dir = tokio::fs::metadata(&path).await.map(|m| m.is_dir()).unwrap_or(false);
+        let _ = if is_dir {
+            tokio::fs::remove_dir_all(&path).await
         } else {
-            std::fs::remove_file(&path)
+            tokio::fs::remove_file(&path).await
         };
     }
 }
@@ -250,15 +257,7 @@ fn cleanup_extraction_artifacts(zip_path: &std::path::Path, model_dir: &std::pat
 /// движка: вызывающий код тогда просто выходит (engine create вернёт нормальную ошибку).
 /// Чистая функция — тестируема без диска.
 fn resolve_active_model_path(cfg: &CoreConfig, transcriber_type: &str) -> Option<std::path::PathBuf> {
-    let path = match transcriber_type {
-        "vosk" => &cfg.model_path,
-        "whisper" => &cfg.whisper_model_path,
-        "gigaam" => &cfg.gigaam_model_path,
-        "gigaam-rnnt" => &cfg.gigaam_rnnt_model_path,
-        "qwen3asr" => &cfg.qwen3asr_model_path,
-        _ => return None,
-    };
-    Some(path.clone())
+    config_model_path(cfg, transcriber_type).map(std::path::Path::to_path_buf)
 }
 
 /// Выбирает запись реестра для движка. Для Whisper в реестре несколько моделей
@@ -291,6 +290,7 @@ async fn prepare_main_dest(
     if transcriber_type == "whisper" {
         model_dir.to_path_buf()
     } else {
+        // Ошибку не логируем отдельно: создание файла ниже вернёт её с контекстом.
         let _ = tokio::fs::create_dir_all(model_dir).await;
         let main_filename = model.download_url.rsplit('/').next().unwrap_or("model.bin");
         model_dir.join(main_filename)
@@ -311,7 +311,9 @@ async fn remove_corrupted_main_file(main_dest: &std::path::Path, min_size: Optio
             min,
             main_dest.display()
         );
-        let _ = tokio::fs::remove_file(main_dest).await;
+        if let Err(e) = tokio::fs::remove_file(main_dest).await {
+            tracing::warn!("Не удалось удалить повреждённый файл {}: {}", main_dest.display(), e);
+        }
     }
 }
 
@@ -335,7 +337,10 @@ pub(crate) struct ModelDownloadSpec<'a> {
 /// `download_file` / `extract_zip_into_model_dir`. Единый источник для `ensure_active_model`
 /// (типовой путь: url/id/extras берутся из реестра) и `registry::download_model` (ручная
 /// загрузка из UI, где url приходит параметром и модели может не быть в реестре).
-pub(crate) async fn download_model_files(ctx: &DownloadCtx<'_>, spec: &ModelDownloadSpec<'_>) -> Result<(), String> {
+pub(crate) async fn download_model_files<R: tauri::Runtime>(
+    ctx: &DownloadCtx<'_, R>,
+    spec: &ModelDownloadSpec<'_>,
+) -> Result<(), String> {
     // Тот же skip как в download_model: если zip уже скачан и валиден по размеру,
     // не перекачиваем 1.8 ГБ ради повторной попытки распаковки.
     let zip_meta = tokio::fs::metadata(spec.main_dest).await;
@@ -415,6 +420,7 @@ pub async fn ensure_active_model(transcriber_type: &str, app: &tauri::AppHandle)
     };
     download_model_files(&ctx, &spec).await?;
 
+    // UI-уведомление best-effort: результат команды уже вернётся вызывающему.
     let _ = app.emit("download://complete", serde_json::json!({ "model_id": model.id }));
     tracing::info!("Модель '{}' успешно установлена", model.display_name);
     Ok(())
@@ -425,6 +431,62 @@ mod tests {
     use super::*;
     use arcanaglyph_core::transcription_models;
     use std::path::PathBuf;
+    use tauri::test::{MockRuntime, mock_app};
+
+    /// Хендл приложения на MockRuntime: функциям нужен `AppHandle` для `Emitter`,
+    /// но не живое окно и не дисплей. `App` держим живым рядом с хендлом.
+    fn mock_handle() -> (tauri::App<MockRuntime>, tauri::AppHandle<MockRuntime>) {
+        let app = mock_app();
+        let handle = app.handle().clone();
+        (app, handle)
+    }
+
+    /// Одноразовый локальный HTTP-сервер на 127.0.0.1: отдаёт `body` на каждый
+    /// из `requests` запросов и закрывает соединение. Внешняя сеть не нужна.
+    fn serve_http(body: Vec<u8>, requests: usize) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local http");
+        let addr = listener.local_addr().expect("local addr");
+        let worker = std::thread::spawn(move || {
+            for _ in 0..requests {
+                let (mut stream, _) = listener.accept().expect("accept");
+                // Дочитываем заголовки запроса до пустой строки, затем отвечаем.
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).expect("read request");
+                    if n == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&buf[..n]);
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).expect("write head");
+                stream.write_all(&body).expect("write body");
+                stream.flush().expect("flush");
+            }
+        });
+        (format!("http://{}/model.bin", addr), worker)
+    }
+
+    /// Собирает zip-архив из пар `(путь внутри архива, содержимое)`.
+    fn write_zip(path: &std::path::Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let file = std::fs::File::create(path).expect("create zip");
+        let mut zip = zip::ZipWriter::new(file);
+        for (name, data) in entries {
+            zip.start_file(*name, SimpleFileOptions::default())
+                .expect("start zip file");
+            zip.write_all(data).expect("write zip entry");
+        }
+        zip.finish().expect("finish zip");
+    }
 
     #[test]
     fn resolve_active_model_path_maps_each_engine() {
@@ -491,5 +553,207 @@ mod tests {
     #[test]
     fn select_registry_model_unknown_is_none() {
         assert!(select_registry_model("totally-unknown", "").is_none());
+    }
+
+    #[tokio::test]
+    async fn download_file_saves_body_and_drops_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("nested/model.bin");
+        let body = b"model-bytes".to_vec();
+        let (url, server) = serve_http(body.clone(), 1);
+        let (_app, handle) = mock_handle();
+        let ctx = DownloadCtx {
+            app: &handle,
+            model_id: "test-model",
+            total_files: 1,
+        };
+
+        download_file(&ctx, &url, &dest, 0, Some(body.len() as u64))
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert!(!dir.path().join("nested/model.bin.partial").exists());
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_file_min_size_mismatch_keeps_partial_and_no_dest() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("model.bin");
+        let (url, server) = serve_http(b"short".to_vec(), 1);
+        let (_app, handle) = mock_handle();
+        let ctx = DownloadCtx {
+            app: &handle,
+            model_id: "m",
+            total_files: 1,
+        };
+
+        let err = download_file(&ctx, &url, &dest, 0, Some(1000)).await.unwrap_err();
+
+        assert!(err.contains("ожидалось не меньше"), "err: {err}");
+        assert!(!dest.exists(), "обрезанный файл не должен появиться под целевым именем");
+        assert!(dir.path().join("model.bin.partial").exists());
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_file_unreachable_url_reports_request_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_app, handle) = mock_handle();
+        let ctx = DownloadCtx {
+            app: &handle,
+            model_id: "m",
+            total_files: 1,
+        };
+
+        let err = download_file(&ctx, "http://127.0.0.1:1/model.bin", &dir.path().join("m.bin"), 0, None)
+            .await
+            .unwrap_err();
+
+        assert!(err.contains("Ошибка запроса"), "err: {err}");
+    }
+
+    #[tokio::test]
+    async fn extract_zip_into_model_dir_extracts_and_removes_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected_dir = dir.path().join("vosk-model-test");
+        std::fs::create_dir_all(&expected_dir).unwrap();
+        let zip_path = expected_dir.join("vosk-model-test.zip");
+        write_zip(
+            &zip_path,
+            &[
+                ("vosk-model-test/conf/model.conf", b"cfg"),
+                ("vosk-model-test/am/final.mdl", b"am"),
+            ],
+        );
+        let (_app, handle) = mock_handle();
+
+        extract_zip_into_model_dir(&zip_path, &expected_dir, "vosk-model-test", &handle)
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(expected_dir.join("conf/model.conf")).unwrap(), b"cfg");
+        assert!(expected_dir.join("am/final.mdl").exists());
+        assert!(!zip_path.exists(), "архив удаляется после успешной распаковки");
+    }
+
+    #[tokio::test]
+    async fn extract_zip_into_model_dir_without_conf_cleans_artifacts_and_keeps_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected_dir = dir.path().join("vosk-model-broken");
+        std::fs::create_dir_all(&expected_dir).unwrap();
+        let zip_path = expected_dir.join("vosk-model-broken.zip");
+        write_zip(&zip_path, &[("vosk-model-broken/am/final.mdl", b"am")]);
+        let (_app, handle) = mock_handle();
+
+        let err = extract_zip_into_model_dir(&zip_path, &expected_dir, "vosk-model-broken", &handle)
+            .await
+            .unwrap_err();
+
+        assert!(err.contains("нет"), "err: {err}");
+        assert!(zip_path.exists(), "архив сохраняется для retry без перекачки");
+        assert!(!expected_dir.join("am").exists(), "частично распакованное удаляется");
+    }
+
+    #[tokio::test]
+    async fn download_model_files_downloads_main_and_extras() {
+        let dir = tempfile::tempdir().unwrap();
+        let model_dir = dir.path().join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let main_dest = model_dir.join("main.bin");
+        let body = b"main".to_vec();
+        // Два запроса: главный файл + один extra.
+        let (url, server) = serve_http(body.clone(), 2);
+        let (_app, handle) = mock_handle();
+        let ctx = DownloadCtx {
+            app: &handle,
+            model_id: "m",
+            total_files: 2,
+        };
+        let extras: &[(&str, &str)] = &[(&url, "extra/extra.txt")];
+        let spec = ModelDownloadSpec {
+            url: &url,
+            main_dest: &main_dest,
+            model_dir: &model_dir,
+            extras,
+            min_size: None,
+        };
+
+        download_model_files(&ctx, &spec).await.unwrap();
+
+        assert_eq!(std::fs::read(&main_dest).unwrap(), body);
+        assert_eq!(std::fs::read(model_dir.join("extra/extra.txt")).unwrap(), body);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_model_files_skips_valid_zip_and_extracts() {
+        let dir = tempfile::tempdir().unwrap();
+        let model_dir = dir.path().join("vosk-model-cached");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let zip_path = model_dir.join("vosk-model-cached.zip");
+        write_zip(&zip_path, &[("vosk-model-cached/conf/model.conf", b"cfg")]);
+        let (_app, handle) = mock_handle();
+        let ctx = DownloadCtx {
+            app: &handle,
+            model_id: "m",
+            total_files: 1,
+        };
+        let spec = ModelDownloadSpec {
+            // URL заведомо недоступен: валидный zip на диске обязан исключить скачивание.
+            url: "http://127.0.0.1:1/never",
+            main_dest: &zip_path,
+            model_dir: &model_dir,
+            extras: &[],
+            min_size: Some(1),
+        };
+
+        download_model_files(&ctx, &spec).await.unwrap();
+
+        assert!(model_dir.join("conf/model.conf").exists());
+        assert!(!zip_path.exists());
+    }
+
+    #[tokio::test]
+    async fn prepare_main_dest_whisper_is_the_file_path_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ggml.bin");
+        let model = transcription_models::find_by_transcriber_type("whisper")
+            .or_else(|| transcription_models::find_by_transcriber_type("gigaam"))
+            .expect("в реестре есть хотя бы одна модель");
+
+        let got = prepare_main_dest("whisper", &path, model).await;
+
+        assert_eq!(got, path);
+    }
+
+    #[tokio::test]
+    async fn prepare_main_dest_engine_dir_uses_url_filename_and_creates_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let model_dir = dir.path().join("gigaam");
+        let model = transcription_models::find_by_transcriber_type("gigaam").expect("gigaam модель в реестре");
+
+        let got = prepare_main_dest("gigaam", &model_dir, model).await;
+
+        let expected_name = model.download_url.rsplit('/').next().unwrap();
+        assert_eq!(got, model_dir.join(expected_name));
+        assert!(model_dir.is_dir(), "директория модели должна быть создана");
+    }
+
+    #[tokio::test]
+    async fn remove_corrupted_main_file_removes_only_too_small() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("small.bin");
+        std::fs::write(&small, vec![0u8; 3]).unwrap();
+        let big = dir.path().join("big.bin");
+        std::fs::write(&big, vec![0u8; 10]).unwrap();
+
+        remove_corrupted_main_file(&small, Some(10)).await;
+        remove_corrupted_main_file(&big, Some(10)).await;
+        remove_corrupted_main_file(&dir.path().join("missing.bin"), Some(10)).await;
+
+        assert!(!small.exists(), "повреждённый (меньше порога) удалён");
+        assert!(big.exists(), "файл валидного размера не тронут");
     }
 }

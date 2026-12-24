@@ -4,8 +4,15 @@
 // с serialize-форматом (snake_case). Полная синхронизация — на следующей
 // итерации (генерация TS-типов из rust-стороны через ts-rs или вручную).
 
+/** Идентификатор движка транскрибации: значение поля `transcriber` конфига и `transcriber_type` у модели. */
 export type TranscriberType = 'vosk' | 'whisper' | 'gigaam' | 'gigaam-rnnt' | 'qwen3asr';
 
+/**
+ * Пользовательский конфиг приложения (зеркало Rust `CoreConfig`).
+ * `transcriber` выбирает движок, поля `*_model_path` хранят путь к модели каждого
+ * движка, `preload_models` — какие модели держать загруженными в память,
+ * остальные поля управляют записью, VAD, хоткеями и видом окна.
+ */
 export interface CoreConfig {
   transcriber: TranscriberType;
   model_path: string;

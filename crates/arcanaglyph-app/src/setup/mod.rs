@@ -11,5 +11,5 @@ pub mod events;
 // Microphone) при старте. Чистый helper компилируется везде, FFI — только macOS.
 pub mod macos_permissions;
 
-pub use app_setup::run_setup;
+pub use app_setup::{WindowFocusFlag, run_setup};
 pub use bootstrap::{run_grant_portal_and_exit, setup_ort_dylib_path, setup_program_name};

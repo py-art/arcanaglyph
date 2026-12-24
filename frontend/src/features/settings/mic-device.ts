@@ -9,6 +9,11 @@
 import { invoke } from '../../shared/lib/tauri';
 import { settingsState, type SettingsConfigSnapshot } from './state';
 
+// Границы ползунка mic-gain и допуск сравнения при change-detection.
+const MIC_GAIN_MIN = 0.5;
+const MIC_GAIN_MAX = 10;
+const MIC_GAIN_EPSILON = 0.01;
+
 interface CfgWithMicFields {
   mic_gain_per_device?: Record<string, number>;
   mic_gain?: number;
@@ -60,11 +65,11 @@ export function collectMicGainOverrides(): Record<string, number> {
   if (!device) return result;
   const gainEl = document.getElementById('s-mic-gain') as HTMLInputElement | null;
   if (!gainEl) return result;
-  const v = Math.max(0.5, Math.min(10, parseFloat(gainEl.value) || 1.0));
+  const v = Math.max(MIC_GAIN_MIN, Math.min(MIC_GAIN_MAX, parseFloat(gainEl.value) || 1.0));
   const displayedAtLoad = base[device] != null
     ? base[device]
     : ((orig && orig.mic_gain) || 1.0);
-  if (Math.abs(v - displayedAtLoad) < 0.01) {
+  if (Math.abs(v - displayedAtLoad) < MIC_GAIN_EPSILON) {
     // Значение не изменилось от загрузки — оставляем map как есть.
     // Если override уже был — он сохраняется. Если не было — не создаём.
     return result;

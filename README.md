@@ -171,6 +171,9 @@ sudo dpkg -r arcanaglyph
 
 ## Разработка
 
+Правила ведения разработки, подготовка и публикация релиза (MR `dev → main`,
+squash, проверка обновления) — в [WORKFLOW_AND_RELEASE.md](WORKFLOW_AND_RELEASE.md).
+
 ```bash
 make help     # Показать все команды
 make run      # Запустить приложение

@@ -42,6 +42,10 @@ export type ApiErrorKind =
   | 'cancelled'
   | 'internal';
 
+/**
+ * Структурированная ошибка от backend'а: `kind` для маппинга иконки/CTA в UI,
+ * `message` для показа пользователю и необязательный `hint` «что делать».
+ */
 export interface ApiError {
   kind: ApiErrorKind;
   message: string;

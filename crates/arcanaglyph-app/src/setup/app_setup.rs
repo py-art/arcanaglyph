@@ -18,6 +18,7 @@ use crate::setup::events::spawn_trigger_listener;
 use crate::setup::events::{run_engine_event_loop, spawn_update_checker};
 use crate::tray;
 use crate::updater;
+use arcanaglyph_core::config::WidgetPosition;
 use arcanaglyph_core::error::ApiError;
 use arcanaglyph_core::history::HistoryDB;
 use arcanaglyph_core::{ArcanaEngine, CoreConfig};
@@ -26,6 +27,18 @@ use std::sync::{Arc, OnceLock};
 use tauri::{Emitter, Manager};
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
+/// Флаг фокуса главного окна для Tauri-state. Отдельный тип нужен, потому что
+/// state в Tauri различается по типу, а `Arc<AtomicBool>` уже занят флагом
+/// видимости окна.
+pub struct WindowFocusFlag(pub Arc<AtomicBool>);
+
+/// Линейный оркестратор Tauri-`.setup()`: создаёт каталог моделей, синхронизирует
+/// autostart, чистит историю, инициализирует окно, engine-загрузчик, update-checker,
+/// глобальные хоткеи (`hotkey` — старт/стоп записи, `hotkey_pause` — пауза), трей и
+/// IPC-trigger listener (Linux). `engine_fallback` — пара (исходный движок,
+/// используемый) для toast'а, если при старте сработал auto-fallback.
+/// Каждый шаг изолирован в своей step-функции ниже; ошибки инициализации
+/// возвращаются вызывающему.
 pub fn run_setup(
     app: &mut tauri::App,
     hotkey: String,
@@ -36,6 +49,7 @@ pub fn run_setup(
     // Создаём директорию моделей если не существует. Сами модели качаем
     // позже через `ensure_active_model` — единым generic-механизмом для всех движков.
     if let Some(models_dir) = CoreConfig::models_dir() {
+        // Ошибку не логируем: без каталога скачивание модели ниже вернёт её с контекстом.
         let _ = std::fs::create_dir_all(&models_dir);
     }
 
@@ -54,7 +68,7 @@ pub fn run_setup(
     run_startup_history_cleanup();
     spawn_retention_cleanup();
 
-    let window_visible = init_window_visibility(app);
+    let (window_visible, window_focused) = init_window_state(app);
 
     // Engine создаётся в фоне — окно показывается сразу (если не minimized)
     let engine_state: EngineState = Arc::new(OnceLock::new());
@@ -70,6 +84,7 @@ pub fn run_setup(
         engine_state.clone(),
         config,
         window_visible,
+        window_focused,
         engine_fallback,
     );
 
@@ -108,8 +123,9 @@ fn run_startup_history_cleanup() {
         && cfg.retention_hours > 0
         && let (Some(db_path), Some(cache)) = (CoreConfig::history_db_path(), CoreConfig::audio_cache_dir())
         && let Ok(db) = arcanaglyph_core::history::HistoryDB::new(&db_path, cache)
+        && let Err(e) = db.cleanup_old_recordings(cfg.retention_hours)
     {
-        let _ = db.cleanup_old_recordings(cfg.retention_hours);
+        tracing::warn!("Разовая очистка истории не удалась: {}", e);
     }
 }
 
@@ -129,6 +145,9 @@ fn spawn_portal_warmup() {
     });
 }
 
+/// Секунд в часе — перевод `retention_hours` в длительность сна.
+const SECS_PER_HOUR: u64 = 3_600;
+
 /// Периодическая очистка истории: интервал = `retention_hours` (читается каждый цикл).
 fn spawn_retention_cleanup() {
     tauri::async_runtime::spawn(async {
@@ -136,40 +155,46 @@ fn spawn_retention_cleanup() {
             let hours = CoreConfig::load().map(|c| c.retention_hours).unwrap_or(0);
             if hours == 0 {
                 // Хранить вечно — спим час и проверяем снова (вдруг настройку поменяли)
-                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(SECS_PER_HOUR)).await;
                 continue;
             }
             // Спим retention_hours, потом чистим
-            tokio::time::sleep(std::time::Duration::from_secs(hours * 3600)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(hours * SECS_PER_HOUR)).await;
 
             if let (Some(db_path), Some(cache)) = (CoreConfig::history_db_path(), CoreConfig::audio_cache_dir())
                 && let Ok(db) = arcanaglyph_core::history::HistoryDB::new(&db_path, cache)
+                && let Err(e) = db.cleanup_old_recordings(hours)
             {
-                let _ = db.cleanup_old_recordings(hours);
+                tracing::warn!("Периодическая очистка истории не удалась: {}", e);
             }
         }
     });
 }
 
-/// Создаёт флаг видимости окна (по `start_minimized`), регистрирует его в Tauri
-/// и прячет окно если запуск свёрнутый. Возвращает Arc для передачи в engine.
-fn init_window_visibility(app: &mut tauri::App) -> Arc<AtomicBool> {
+/// Создаёт флаги видимости (по `start_minimized`) и фокуса главного окна,
+/// регистрирует их в Tauri и показывает окно, если запуск не свёрнутый.
+/// Возвращает `(window_visible, window_focused)` для передачи в engine.
+/// Флаг фокуса обновляется в `handle_window_event` по `WindowEvent::Focused`.
+fn init_window_state(app: &mut tauri::App) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
     // Проверяем start_minimized до инициализации движка
     let start_minimized = CoreConfig::load().map(|c| c.start_minimized).unwrap_or(false);
 
     let window_visible = Arc::new(AtomicBool::new(!start_minimized));
+    let window_focused = Arc::new(AtomicBool::new(false));
     app.manage(window_visible.clone());
+    app.manage(WindowFocusFlag(window_focused.clone()));
 
     // Окно создаётся скрытым (`"visible": false` в tauri.conf) — показываем его
     // ТОЛЬКО если старт не свёрнутый. Так нет гонки «окно мелькнуло и спряталось»:
     // при start_minimized оно вообще не появляется. Прежний подход (visible:true +
     // hide() здесь) был ненадёжен — компоновщик успевал показать окно до hide().
     if !start_minimized && let Some(window) = app.get_webview_window("main") {
+        // Косметика UI: ошибки показа/фокуса не влияют на работу приложения.
         let _ = window.show();
         let _ = window.set_focus();
     }
 
-    window_visible
+    (window_visible, window_focused)
 }
 
 /// Создаёт временную `HistoryDB` (до загрузки engine) и регистрирует её в Tauri.
@@ -199,7 +224,7 @@ fn init_update_checker(app: &tauri::App, history_db: &Arc<HistoryDB>) {
     //    незавершённой установке снова покажется баннер «Доступно», и пользователь
     //    сможет повторить обновление.
     if updater::read_state(history_db).applying_version.is_some() {
-        let _ = updater::clear_applying(history_db);
+        updater::clear_applying_logged(history_db);
     }
     // 1. Если в state уже знаем про более свежий релиз — эмитим
     //    `update://available` сразу, чтобы UI получил баннер до
@@ -207,6 +232,8 @@ fn init_update_checker(app: &tauri::App, history_db: &Arc<HistoryDB>) {
     //    `cached_pending_update` сам фильтрует applying_version,
     //    так что available + applying для одной версии не конфликтуют.
     if let Some(info) = updater::cached_pending_update(history_db) {
+        // UI-событие best-effort: если фронтенд не подписан, баннер появится
+        // на первой фоновой проверке.
         let _ = app.handle().emit("update://available", info);
     }
     // 2. Фоновый чекер с exponential backoff.
@@ -221,6 +248,7 @@ fn spawn_engine_loader(
     engine_state: EngineState,
     config: CoreConfig,
     window_visible: Arc<AtomicBool>,
+    window_focused: Arc<AtomicBool>,
     engine_fallback: Option<(String, String)>,
 ) {
     let active_transcriber = config.transcriber.as_str().to_string();
@@ -231,23 +259,28 @@ fn spawn_engine_loader(
             // ожидает frontend; UI получит правильный kind (DiskSpace / Network / ModelLoad)
             // и подходящий hint.
             let api_err = ApiError::from_message(&format!("Не удалось скачать модель: {}", e));
+            // UI-событие best-effort; сама ошибка уже залогирована выше.
             let _ = app_handle.emit("engine://error", &api_err);
             return;
         }
 
-        let result = tokio::task::spawn_blocking(move || ArcanaEngine::new(config, window_visible)).await;
+        let result =
+            tokio::task::spawn_blocking(move || ArcanaEngine::new(config, window_visible, window_focused)).await;
 
         match result {
             Ok(Ok(engine)) => {
                 // Подписываемся на события ПЕРЕД set, пока есть ownership
                 let rx = engine.subscribe();
+                // OnceLock ставится один раз за жизнь процесса; Err = уже установлен.
                 let _ = engine_state.set(engine);
                 tracing::info!("Engine готов к работе");
+                // UI-событие best-effort: Err = нет окна/подписчика, не ошибка.
                 let _ = app_handle.emit("engine://model-loaded", serde_json::json!({}));
 
                 // Если при старте сработал auto-fallback на дефолтный движок — сообщаем UI,
                 // чтобы тот показал toast «движок X недоступен, используется Y».
                 if let Some((original, fallback)) = engine_fallback {
+                    // UI-событие best-effort: Err = нет окна/подписчика, не ошибка.
                     let _ = app_handle.emit(
                         "engine://fallback",
                         serde_json::json!({ "original": original, "fallback": fallback }),
@@ -265,6 +298,7 @@ fn spawn_engine_loader(
                 // `e` тут — `ArcanaError`, поэтому конвертим напрямую через from_arcana
                 // (точнее чем from_message — не теряем kind на парсинге строки).
                 let api_err = ApiError::from_arcana(&e);
+                // UI-событие best-effort; сама ошибка уже залогирована выше.
                 let _ = app_handle.emit("engine://error", &api_err);
             }
             Err(e) => {
@@ -296,6 +330,7 @@ fn spawn_model_preload(app_handle: &tauri::AppHandle, engine_state: &EngineState
             match e.preload_model(&t_type) {
                 Ok(name) => {
                     tracing::info!("Модель '{}' предзагружена", name);
+                    // UI-событие best-effort: Err = нет окна/подписчика, не ошибка.
                     let _ = app_h.emit("engine://model-preloaded", serde_json::json!({ "model": name }));
                 }
                 Err(err) => tracing::warn!("Не удалось предзагрузить модель: {}", err),
@@ -331,6 +366,7 @@ fn build_recording_widget(app: &tauri::App, widget_position: &str) {
         .transparent(true)
         .always_on_top(true)
         .visible(false)
+        .focusable(false)
         .skip_taskbar(true);
 
     // Позиционируем виджет по выбору пользователя (config.widget_position).
@@ -339,13 +375,13 @@ fn build_recording_widget(app: &tauri::App, widget_position: &str) {
     if let Some(monitor) = app.primary_monitor().ok().flatten() {
         let screen = monitor.size();
         let scale = monitor.scale_factor();
-        let (x, y) = arcanaglyph_core::config::widget_position_xy(
-            widget_position,
-            screen.width as f64 / scale,
-            screen.height as f64 / scale,
-            widget_width,
-            widget_height,
-        );
+        let (x, y) = arcanaglyph_core::config::widget_position_xy(WidgetPosition {
+            pos: widget_position,
+            screen_w: screen.width as f64 / scale,
+            screen_h: screen.height as f64 / scale,
+            widget_w: widget_width,
+            widget_h: widget_height,
+        });
         builder = builder.position(x, y);
     }
 
@@ -354,37 +390,33 @@ fn build_recording_widget(app: &tauri::App, widget_position: &str) {
     }
 }
 
+/// Регистрирует одну горячую клавишу: разбирает строку в `Shortcut` и передаёт
+/// её в `register`, логируя исход. Регистрация приходит замыканием, поэтому
+/// разбор и ветвление по ошибкам проверяются юнит-тестом без живого Tauri App.
+fn register_one_hotkey<E: std::fmt::Display>(
+    hotkey: &str,
+    register: impl FnOnce(tauri_plugin_global_shortcut::Shortcut) -> Result<(), E>,
+) {
+    match hotkey.parse::<tauri_plugin_global_shortcut::Shortcut>() {
+        Ok(shortcut) => match register(shortcut) {
+            Ok(()) => tracing::info!("Горячая клавиша '{}' зарегистрирована", hotkey),
+            Err(e) => {
+                tracing::error!("Не удалось зарегистрировать горячую клавишу '{}': {}", hotkey, e)
+            }
+        },
+        Err(e) => tracing::error!("Невалидная горячая клавиша '{}': {}", hotkey, e),
+    }
+}
+
 /// Регистрирует глобальные горячие клавиши через tauri-plugin-global-shortcut
 /// (trigger + опциональная пауза).
 fn register_app_hotkeys(app: &tauri::App, hotkey: &str, hotkey_pause: &str) {
     // Регистрируем глобальные горячие клавиши
-    match hotkey.parse::<tauri_plugin_global_shortcut::Shortcut>() {
-        Ok(shortcut) => {
-            if let Err(e) = app.global_shortcut().register(shortcut) {
-                tracing::error!("Не удалось зарегистрировать горячую клавишу '{}': {}", hotkey, e);
-            } else {
-                tracing::info!("Горячая клавиша '{}' зарегистрирована", hotkey);
-            }
-        }
-        Err(e) => {
-            tracing::error!("Невалидная горячая клавиша '{}': {}", hotkey, e);
-        }
-    }
+    register_one_hotkey(hotkey, |shortcut| app.global_shortcut().register(shortcut));
 
     // Регистрируем горячую клавишу паузы (если задана)
     if !hotkey_pause.is_empty() {
-        match hotkey_pause.parse::<tauri_plugin_global_shortcut::Shortcut>() {
-            Ok(shortcut) => {
-                if let Err(e) = app.global_shortcut().register(shortcut) {
-                    tracing::error!("Не удалось зарегистрировать клавишу паузы '{}': {}", hotkey_pause, e);
-                } else {
-                    tracing::info!("Горячая клавиша паузы '{}' зарегистрирована", hotkey_pause);
-                }
-            }
-            Err(e) => {
-                tracing::error!("Невалидная клавиша паузы '{}': {}", hotkey_pause, e);
-            }
-        }
+        register_one_hotkey(hotkey_pause, |shortcut| app.global_shortcut().register(shortcut));
     }
 }
 
@@ -432,4 +464,52 @@ fn ensure_gnome_hotkeys(hotkey: &str, hotkey_pause: &str) {
     // Пинок XKB на X11+GNOME: без него кириллические keybindings не срабатывают
     // до ручного переключения раскладки (детали — в `kick_xkb_on_x11`).
     kick_xkb_on_x11();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn test_register_one_hotkey_registers_valid_shortcut() {
+        // Валидный хоткей доходит до регистрации уже разобранным в Shortcut.
+        let registered = RefCell::new(Vec::new());
+        register_one_hotkey("Ctrl+Shift+A", |shortcut| {
+            registered.borrow_mut().push(shortcut);
+            Ok::<(), &str>(())
+        });
+
+        let expected = "Ctrl+Shift+A"
+            .parse::<tauri_plugin_global_shortcut::Shortcut>()
+            .expect("хоткей должен разбираться");
+        assert_eq!(*registered.borrow(), vec![expected]);
+    }
+
+    #[test]
+    fn test_register_one_hotkey_skips_register_for_invalid_shortcut() {
+        // Невалидная строка не должна доходить до регистрации.
+        let called = RefCell::new(false);
+        register_one_hotkey("не-хоткей", |_| {
+            *called.borrow_mut() = true;
+            Ok::<(), &str>(())
+        });
+
+        assert!(
+            !*called.borrow(),
+            "register не должен вызываться для невалидного хоткея"
+        );
+    }
+
+    #[test]
+    fn test_register_one_hotkey_keeps_going_on_register_error() {
+        // Ошибка регистрации только логируется: попытка одна, паники нет.
+        let attempts = RefCell::new(0);
+        register_one_hotkey("Ctrl+Shift+A", |_| {
+            *attempts.borrow_mut() += 1;
+            Err::<(), &str>("занято")
+        });
+
+        assert_eq!(*attempts.borrow(), 1);
+    }
 }

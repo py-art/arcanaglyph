@@ -9,6 +9,14 @@ import { invoke } from '../../shared/lib/tauri';
 import { i18n } from '../../shared/lib/i18n';
 import { showToast } from '../../shared/ui/toast';
 
+// Повторяющееся событие клика и класс показа dropdown'а.
+const EVENT_CLICK = 'click';
+const CLASS_VISIBLE = 'visible';
+
+// Длительности toast-уведомлений (мс).
+const TOAST_MS_SAVED = 5000;
+const TOAST_MS_ERROR = 3000;
+
 /**
  * Подключить dropdown «Экспорт» на history-странице. Идемпотентен —
  * безопасно звать один раз при mountHistoryPage.
@@ -19,26 +27,26 @@ export function mountHistoryExport(): void {
   if (!exportMenu || !exportBtn) return;
 
   // Открыть/закрыть dropdown по клику на кнопку
-  exportBtn.addEventListener('click', e => {
+  exportBtn.addEventListener(EVENT_CLICK, e => {
     e.stopPropagation();
-    exportMenu.classList.toggle('visible');
+    exportMenu.classList.toggle(CLASS_VISIBLE);
   });
 
   // Закрытие по клику вне dropdown'а
-  document.addEventListener('click', () => exportMenu.classList.remove('visible'));
-  exportMenu.addEventListener('click', e => e.stopPropagation());
+  document.addEventListener(EVENT_CLICK, () => exportMenu.classList.remove(CLASS_VISIBLE));
+  exportMenu.addEventListener(EVENT_CLICK, e => e.stopPropagation());
 
   async function exportHistory(format: string): Promise<void> {
-    exportMenu!.classList.remove('visible');
+    exportMenu!.classList.remove(CLASS_VISIBLE);
     try {
       await invoke('export_history', { format });
-      showToast(i18n.t('toast.file_saved'), 'success', 5000);
+      showToast(i18n.t('toast.file_saved'), 'success', TOAST_MS_SAVED);
     } catch (e) {
-      showToast(`${i18n.t('toast.error')}: ${e}`, 'error', 3000);
+      showToast(`${i18n.t('toast.error')}: ${e}`, 'error', TOAST_MS_ERROR);
     }
   }
 
   document.querySelectorAll<HTMLElement>('.export-dropdown-item').forEach(item => {
-    item.addEventListener('click', () => exportHistory(item.dataset.format || ''));
+    item.addEventListener(EVENT_CLICK, () => exportHistory(item.dataset.format || ''));
   });
 }

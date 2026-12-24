@@ -12,6 +12,13 @@ const N_FFT: usize = 400;
 const HOP_LENGTH: usize = 160;
 const N_MELS: usize = 128;
 
+/// Пол перед log10 mel-спектрограммы.
+const LOG_MEL_FLOOR: f32 = 1e-10;
+/// Динамический диапазон log-mel относительно максимума (Whisper-style).
+const LOG_MEL_DYNAMIC_RANGE: f32 = 8.0;
+/// Сдвиг и масштаб Whisper-нормализации: (x + 4) / 4.
+const LOG_MEL_NORM_SHIFT: f32 = 4.0;
+
 /// Вычисляет Whisper-совместимую log-mel спектрограмму.
 /// Вход: f32 сэмплы при 16kHz. Выход: [128, T_frames].
 pub fn compute_mel_spectrogram(samples: &[f32]) -> Array2<f32> {
@@ -36,15 +43,15 @@ pub fn compute_mel_spectrogram(samples: &[f32]) -> Array2<f32> {
     let mut mel_spec = filterbank.dot(&power_spec);
 
     // log10(max(mel, 1e-10))
-    mel_spec.mapv_inplace(|x| x.max(1e-10).log10());
+    mel_spec.mapv_inplace(|x| x.max(LOG_MEL_FLOOR).log10());
 
     // Dynamic range: max(x, max - 8.0)
     let max_val = mel_spec.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let min_val = max_val - 8.0;
+    let min_val = max_val - LOG_MEL_DYNAMIC_RANGE;
     mel_spec.mapv_inplace(|x| x.max(min_val));
 
     // Нормализация: (x + 4.0) / 4.0
-    mel_spec.mapv_inplace(|x| (x + 4.0) / 4.0);
+    mel_spec.mapv_inplace(|x| (x + LOG_MEL_NORM_SHIFT) / LOG_MEL_NORM_SHIFT);
 
     mel_spec
 }
@@ -52,11 +59,17 @@ pub fn compute_mel_spectrogram(samples: &[f32]) -> Array2<f32> {
 // Slaney (non-HTK) mel scale: линейно до 1000 Гц, лог-шкала выше.
 const SLANEY_F_SP: f32 = 200.0 / 3.0;
 const SLANEY_MIN_LOG_HZ: f32 = 1000.0;
+/// Верхняя точка log-шага Slaney-шкалы.
+const SLANEY_LOGSTEP_TOP: f32 = 6.4;
+/// Делитель log-шага Slaney-шкалы (librosa: ln(6.4) / 27).
+const SLANEY_LOGSTEP_DIVISOR: f32 = 27.0;
+/// Множитель Slaney-нормализации треугольного фильтра.
+const SLANEY_NORM_SCALE: f32 = 2.0;
 
 /// Slaney mel scale: Hz → mel. Чистая функция (тестируется roundtrip'ом).
 fn slaney_hz_to_mel(hz: f32) -> f32 {
     let min_log_mel = SLANEY_MIN_LOG_HZ / SLANEY_F_SP;
-    let logstep = (6.4f32).ln() / 27.0;
+    let logstep = SLANEY_LOGSTEP_TOP.ln() / SLANEY_LOGSTEP_DIVISOR;
     if hz < SLANEY_MIN_LOG_HZ {
         hz / SLANEY_F_SP
     } else {
@@ -67,7 +80,7 @@ fn slaney_hz_to_mel(hz: f32) -> f32 {
 /// Обратное `slaney_hz_to_mel`: mel → Hz. Чистая функция.
 fn slaney_mel_to_hz(mel: f32) -> f32 {
     let min_log_mel = SLANEY_MIN_LOG_HZ / SLANEY_F_SP;
-    let logstep = (6.4f32).ln() / 27.0;
+    let logstep = SLANEY_LOGSTEP_TOP.ln() / SLANEY_LOGSTEP_DIVISOR;
     if mel < min_log_mel {
         mel * SLANEY_F_SP
     } else {
@@ -75,16 +88,19 @@ fn slaney_mel_to_hz(mel: f32) -> f32 {
     }
 }
 
-/// Заполняет одну mel-строку filterbank треугольным окном [left, center, right]
-/// с Slaney-нормализацией (деление на ширину полосы). Вынесено из цикла
-/// `mel_filterbank_slaney` — убирает вложенность и снижает сложность.
-fn fill_triangular_mel_filter(
-    mut row: ndarray::ArrayViewMut1<f32>,
-    fft_freqs: &Array1<f32>,
+/// Границы треугольного mel-фильтра в Hz: левая, центральная и правая точки.
+/// Тройка описывает одно окно и всегда передаётся вместе.
+struct MelTriangle {
     left: f32,
     center: f32,
     right: f32,
-) {
+}
+
+/// Заполняет одну mel-строку filterbank треугольным окном [left, center, right]
+/// с Slaney-нормализацией (деление на ширину полосы). Вынесено из цикла
+/// `mel_filterbank_slaney` — убирает вложенность и снижает сложность.
+fn fill_triangular_mel_filter(mut row: ndarray::ArrayViewMut1<f32>, fft_freqs: &Array1<f32>, triangle: MelTriangle) {
+    let MelTriangle { left, center, right } = triangle;
     for (bin, &freq) in fft_freqs.iter().enumerate() {
         if freq >= left && freq <= center && center > left {
             row[bin] = (freq - left) / (center - left);
@@ -93,7 +109,7 @@ fn fill_triangular_mel_filter(
         }
     }
     // Slaney normalization: делим на ширину полосы.
-    let enorm = 2.0 / (right - left);
+    let enorm = SLANEY_NORM_SCALE / (right - left);
     for v in row.iter_mut() {
         *v *= enorm;
     }
@@ -127,9 +143,11 @@ fn mel_filterbank_slaney() -> Array2<f32> {
         fill_triangular_mel_filter(
             filterbank.row_mut(mel),
             &fft_freqs,
-            hz_points[mel],
-            hz_points[mel + 1],
-            hz_points[mel + 2],
+            MelTriangle {
+                left: hz_points[mel],
+                center: hz_points[mel + 1],
+                right: hz_points[mel + 2],
+            },
         );
     }
     filterbank
@@ -148,10 +166,14 @@ pub fn feat_extract_output_lengths(input_length: usize) -> usize {
 mod tests {
     use super::*;
 
+    use crate::dsp::test_fixtures::{
+        assert_filterbank_shape_and_non_negative, assert_hz_mel_roundtrip, silence_1s_16k,
+    };
+
     #[test]
     fn test_mel_output_shape() {
-        // 1 секунда при 16kHz
-        let samples = vec![0.0f32; 16000];
+        // 1 секунда при 16kHz (общая фикстура dsp::test_fixtures)
+        let samples = silence_1s_16k();
         let mel = compute_mel_spectrogram(&samples);
         assert_eq!(mel.shape()[0], 128);
         // n_frames = (16000 + 400 - 400) / 160 + 1 = 101
@@ -167,18 +189,18 @@ mod tests {
     #[test]
     fn test_slaney_filterbank_shape() {
         let fb = mel_filterbank_slaney();
-        assert_eq!(fb.shape(), &[128, 201]);
-        // Все значения >= 0
-        assert!(fb.iter().all(|&v| v >= 0.0));
+        assert_filterbank_shape_and_non_negative(&fb, [128, 201]);
     }
 
     #[test]
     fn test_slaney_mel_hz_roundtrip() {
         // Hz → mel → Hz возвращает исходную частоту на обеих ветвях шкалы
         // (линейной < 1000 Гц и логарифмической выше).
-        for &hz in &[0.0f32, 250.0, 999.0, 1000.0, 4000.0, 8000.0] {
-            let back = slaney_mel_to_hz(slaney_hz_to_mel(hz));
-            assert!((back - hz).abs() < 1.0, "roundtrip {hz} → {back}");
-        }
+        assert_hz_mel_roundtrip(
+            slaney_hz_to_mel,
+            slaney_mel_to_hz,
+            &[0.0, 250.0, 999.0, 1000.0, 4000.0, 8000.0],
+            1.0,
+        );
     }
 }

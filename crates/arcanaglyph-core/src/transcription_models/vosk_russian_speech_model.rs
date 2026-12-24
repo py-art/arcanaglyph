@@ -14,6 +14,8 @@
 
 use super::SpeechModelInfo;
 
+/// Метаданные Vosk Russian 0.42 для реестра моделей: id, имя, URL zip-архива
+/// и порог минимального размера скачанного архива.
 pub static MODEL: SpeechModelInfo = SpeechModelInfo {
     id: "vosk-ru-0.42",
     display_name: "Vosk Russian 0.42",

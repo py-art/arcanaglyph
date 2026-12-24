@@ -8,15 +8,22 @@ use super::{EngineState, get_engine};
 use crate::setup::bootstrap::set_autostart;
 use crate::tray;
 use arcanaglyph_core::CoreConfig;
-use arcanaglyph_core::config::TranscriberType;
+use arcanaglyph_core::config::{TranscriberType, WidgetPosition};
 use arcanaglyph_core::history::{HistoryDB, HistoryEntry};
 use std::sync::Arc;
 use tauri::Manager;
 
+/// Текст ошибки, когда запись истории с указанным `recording_id` не найдена.
+const RECORDING_NOT_FOUND: &str = "Запись не найдена";
+/// Сколько последних записей просматривать при поиске записи для retranscribe.
+const LOOKUP_LIMIT_RETRANSCRIBE: u32 = 1_000;
+/// Сколько последних записей просматривать при поиске записи для воспроизведения.
+const LOOKUP_LIMIT_AUDIO_DATA: u32 = 100_000;
+
 /// Декодирует сырой PCM s16le (little-endian) в сэмплы i16. Неполный хвостовой
-/// байт игнорируется (`chunks_exact`). Чистая функция — вынесена для тестируемости.
+/// байт игнорируется (`as_chunks`). Чистая функция — вынесена для тестируемости.
 fn decode_pcm_i16le(raw: &[u8]) -> Vec<i16> {
-    raw.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()
+    raw.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)).collect()
 }
 
 /// Находит запись истории по `recording_id` (среди первых `limit`) и проверяет
@@ -33,7 +40,7 @@ fn find_recording_with_audio(
     let entry = entries
         .into_iter()
         .find(|e| e.recording.id == recording_id)
-        .ok_or("Запись не найдена")?;
+        .ok_or(RECORDING_NOT_FOUND)?;
     if !entry.audio_exists {
         return Err(missing_msg.to_string());
     }
@@ -71,13 +78,15 @@ pub fn save_config(
     {
         let screen = monitor.size();
         let scale = monitor.scale_factor();
-        let (x, y) = arcanaglyph_core::config::widget_position_xy(
-            &config.widget_position,
-            screen.width as f64 / scale,
-            screen.height as f64 / scale,
-            arcanaglyph_core::config::WIDGET_WIDTH,
-            arcanaglyph_core::config::WIDGET_HEIGHT,
-        );
+        let (x, y) = arcanaglyph_core::config::widget_position_xy(WidgetPosition {
+            pos: &config.widget_position,
+            screen_w: screen.width as f64 / scale,
+            screen_h: screen.height as f64 / scale,
+            widget_w: arcanaglyph_core::config::WIDGET_WIDTH,
+            widget_h: arcanaglyph_core::config::WIDGET_HEIGHT,
+        });
+        // Косметика: позиция виджета best-effort (на Wayland её может проигнорировать mutter,
+        // см. комментарий выше) — конфиг уже сохранён.
         let _ = w.set_position(tauri::LogicalPosition::new(x, y));
     }
 
@@ -107,14 +116,17 @@ pub fn save_config(
         if prev_transcriber != new_transcriber {
             let engine_state: EngineState = engine.inner().clone();
             tauri::async_runtime::spawn(async move {
-                let _ = tokio::task::spawn_blocking(move || {
+                if let Err(e) = tokio::task::spawn_blocking(move || {
                     if let Some(e) = engine_state.get()
                         && let Err(err) = e.preload_model(&new_transcriber)
                     {
                         tracing::warn!("Eager preload '{:?}' не удалась: {}", new_transcriber, err);
                     }
                 })
-                .await;
+                .await
+                {
+                    tracing::warn!("Eager preload завершился с ошибкой: {}", e);
+                }
             });
         }
     }
@@ -123,7 +135,7 @@ pub fn save_config(
 
 /// Загружает конфиг, применяет мутацию одного поля и сохраняет. Общий путь для
 /// команд вида «сохранить настройку» (load → mutate → save).
-fn update_config(mutate: impl FnOnce(&mut CoreConfig)) -> Result<(), String> {
+fn mutate_config(mutate: impl FnOnce(&mut CoreConfig)) -> Result<(), String> {
     let mut cfg = CoreConfig::load().map_err(|e| e.to_string())?;
     mutate(&mut cfg);
     cfg.save().map_err(|e| e.to_string())
@@ -132,13 +144,13 @@ fn update_config(mutate: impl FnOnce(&mut CoreConfig)) -> Result<(), String> {
 /// Tauri-команда: сохранить выбранный период фильтра истории (без применения к движку)
 #[tauri::command]
 pub fn set_history_filter(secs: u64) -> Result<(), String> {
-    update_config(|cfg| cfg.history_filter_secs = secs)
+    mutate_config(|cfg| cfg.history_filter_secs = secs)
 }
 
 /// Tauri-команда: сохранить выбранный язык интерфейса (без применения к движку)
 #[tauri::command]
 pub fn set_language(lang: String) -> Result<(), String> {
-    update_config(|cfg| cfg.language = lang)
+    mutate_config(|cfg| cfg.language = lang)
 }
 
 /// Tauri-команда: получить историю транскрибаций
@@ -194,7 +206,7 @@ async fn load_recording_samples(db: &HistoryDB, recording_id: i64) -> Result<Vec
     let entry = find_recording_with_audio(
         db,
         recording_id,
-        1000,
+        LOOKUP_LIMIT_RETRANSCRIBE,
         "Аудиофайл удалён — повторная транскрибация невозможна",
     )?;
     let raw_bytes = tokio::fs::read(&entry.recording.audio_path)
@@ -276,7 +288,7 @@ pub async fn retranscribe(
 pub fn get_audio_data(recording_id: i64, db: tauri::State<'_, Arc<HistoryDB>>) -> Result<serde_json::Value, String> {
     use base64::Engine;
 
-    let entry = find_recording_with_audio(&db, recording_id, 100000, "Аудиофайл удалён")?;
+    let entry = find_recording_with_audio(&db, recording_id, LOOKUP_LIMIT_AUDIO_DATA, "Аудиофайл удалён")?;
 
     let raw_bytes =
         std::fs::read(&entry.recording.audio_path).map_err(|e| format!("Не удалось прочитать аудио: {}", e))?;
@@ -294,6 +306,16 @@ pub fn get_audio_data(recording_id: i64, db: tauri::State<'_, Arc<HistoryDB>>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arcanaglyph_core::history::test_fixtures::temp_history_db;
+
+    /// App на MockRuntime с управляемым `Arc<HistoryDB>`: команды принимают
+    /// `tauri::State<'_, Arc<HistoryDB>>`, которому не нужен живой дисплей/окно.
+    /// App держим живым в тесте, пока нужен state.
+    fn mock_app_with_db(db: HistoryDB) -> tauri::App<tauri::test::MockRuntime> {
+        let app = tauri::test::mock_app();
+        app.manage(Arc::new(db));
+        app
+    }
 
     #[test]
     fn test_decode_pcm_i16le() {
@@ -306,5 +328,145 @@ mod tests {
         );
         // Неполный хвостовой байт игнорируется (chunks_exact).
         assert_eq!(decode_pcm_i16le(&[0x01, 0x00, 0x7F]), vec![1]);
+    }
+
+    /// `get_history` читает историю из управляемого `Arc<HistoryDB>` и отдаёт
+    /// фронту JSON `{ entries, total }` (без фильтра по времени: since_secs = 0).
+    #[test]
+    fn get_history_returns_entries_and_total_from_db() {
+        let (db, dir) = temp_history_db("get_history");
+        let rec = db.add_recording("/tmp/a.raw", 5).unwrap();
+        db.add_transcription(rec, "привет мир", "gigaam-v3", "gigaam").unwrap();
+
+        let app = mock_app_with_db(db);
+        let json = get_history(0, 10, 0, app.state()).expect("get_history");
+
+        assert_eq!(json["total"], 1);
+        assert_eq!(json["entries"][0]["recording"]["id"], rec);
+        assert_eq!(json["entries"][0]["transcriptions"][0]["text"], "привет мир");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `delete_history_entry` удаляет запись (и каскадом её транскрибации) из БД.
+    #[test]
+    fn delete_history_entry_removes_recording() {
+        let (db, dir) = temp_history_db("delete_entry");
+        let rec = db.add_recording("/tmp/b.raw", 3).unwrap();
+        db.add_transcription(rec, "текст", "m", "gigaam").unwrap();
+
+        let app = mock_app_with_db(db);
+        delete_history_entry(rec, app.state()).expect("delete_history_entry");
+
+        let (entries, total) = app.state::<Arc<HistoryDB>>().query(0, 10, 0).expect("query");
+        assert_eq!(total, 0);
+        assert!(entries.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `clear_history` очищает всю историю одним вызовом.
+    #[test]
+    fn clear_history_empties_db() {
+        let (db, dir) = temp_history_db("clear_history");
+        db.add_recording("/tmp/c1.raw", 1).unwrap();
+        db.add_recording("/tmp/c2.raw", 2).unwrap();
+
+        let app = mock_app_with_db(db);
+        clear_history(app.state()).expect("clear_history");
+
+        let (_, total) = app.state::<Arc<HistoryDB>>().query(0, 10, 0).expect("query");
+        assert_eq!(total, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `get_audio_data` без валидной записи возвращает понятную ошибку и не
+    /// доходит до чтения конфига/аудио (успешный путь требует CoreConfig::load
+    /// из реального XDG-конфига → live-verify).
+    #[test]
+    fn get_audio_data_errors_for_unknown_or_missing_audio() {
+        let (db, dir) = temp_history_db("audio_data_errors");
+        let app = mock_app_with_db(db);
+
+        assert_eq!(get_audio_data(999, app.state()).unwrap_err(), "Запись не найдена");
+
+        let rec = app
+            .state::<Arc<HistoryDB>>()
+            .add_recording("/tmp/nope_arcanaglyph.wav", 1)
+            .unwrap();
+        assert_eq!(get_audio_data(rec, app.state()).unwrap_err(), "Аудиофайл удалён");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `find_recording_with_audio` различает три исхода: запись не найдена,
+    /// запись есть но аудио удалено, запись с аудио на диске.
+    #[test]
+    fn find_recording_with_audio_distinguishes_outcomes() {
+        let (db, dir) = temp_history_db("find_audio");
+
+        assert_eq!(
+            find_recording_with_audio(&db, 42, 100, "Аудио удалено").unwrap_err(),
+            "Запись не найдена"
+        );
+
+        let missing = db.add_recording("/tmp/nope_arcanaglyph.wav", 1).unwrap();
+        assert_eq!(
+            find_recording_with_audio(&db, missing, 100, "Аудио удалено").unwrap_err(),
+            "Аудио удалено"
+        );
+
+        let audio_path = dir.join("real.raw");
+        std::fs::write(&audio_path, [0u8, 1]).unwrap();
+        let ok = db.add_recording(audio_path.to_str().unwrap(), 1).unwrap();
+        let entry = find_recording_with_audio(&db, ok, 100, "Аудио удалено").expect("entry");
+        assert_eq!(entry.recording.id, ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `ensure_not_duplicate` блокирует только уже распознанную модель, а другую
+    /// модель для той же записи пропускает.
+    #[test]
+    fn ensure_not_duplicate_blocks_only_same_model() {
+        let (db, dir) = temp_history_db("ensure_dup");
+        let rec = db.add_recording("/tmp/d.raw", 1).unwrap();
+
+        ensure_not_duplicate(&db, rec, "gigaam-v3").expect("пока транскрибаций нет");
+        db.add_transcription(rec, "t", "gigaam-v3", "gigaam").unwrap();
+
+        let err = ensure_not_duplicate(&db, rec, "gigaam-v3").unwrap_err();
+        assert!(err.contains("уже распознана"), "err: {err}");
+        ensure_not_duplicate(&db, rec, "whisper-large").expect("другая модель не блокируется");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `load_recording_samples` читает PCM-файл записи и декодирует s16le,
+    /// а на несуществующей записи возвращает ошибку, а не пустой вектор.
+    #[tokio::test]
+    async fn load_recording_samples_reads_and_decodes_pcm() {
+        let (db, dir) = temp_history_db("load_samples");
+        let audio_path = dir.join("samples.raw");
+        std::fs::write(&audio_path, [0x01, 0x00, 0xFF, 0xFF]).unwrap();
+        let rec = db.add_recording(audio_path.to_str().unwrap(), 1).unwrap();
+
+        assert_eq!(load_recording_samples(&db, rec).await.expect("samples"), vec![1, -1]);
+        assert!(load_recording_samples(&db, 999).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ранний выход `retranscribe`: движок, не скомпилированный в сборку,
+    /// отвергается до чтения аудио и конфига. В all-engines сборке раннего
+    /// выхода нет (все движки доступны) — тест тогда ничего не проверяет.
+    #[tokio::test]
+    async fn retranscribe_rejects_engine_not_compiled() {
+        let Some(uncompiled) = ["vosk", "whisper", "gigaam", "gigaam-rnnt", "qwen3asr"]
+            .into_iter()
+            .find(|id| !TranscriberType::compiled_engines().iter().any(|t| t.as_str() == *id))
+        else {
+            return;
+        };
+
+        let (db, dir) = temp_history_db("retranscribe_uncompiled");
+        let app = mock_app_with_db(db);
+        let err = retranscribe(1, uncompiled.to_string(), app.state()).await.unwrap_err();
+        assert!(err.contains("недоступен в этой сборке"), "err: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

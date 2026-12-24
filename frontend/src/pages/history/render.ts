@@ -8,6 +8,27 @@ import { invoke } from '../../shared/lib/tauri';
 import { i18n } from '../../shared/lib/i18n';
 import { initCustomSelects } from '../../shared/ui/custom-select';
 
+// Повторяющиеся DOM-тег и событие при сборке карточек.
+const TAG_DIV = 'div';
+const EVENT_CLICK = 'click';
+
+// CSS-классы состояния.
+const CLASS_VISIBLE = 'visible';
+const CLASS_PLAYING = 'playing';
+
+// i18n-ключи, дублируемые в тексте и data-атрибутах.
+const I18N_RECOGNIZE_BTN = 'history.recognize_btn';
+const I18N_MIC_PAUSE = 'mic.pause';
+const I18N_MIC_RESUME = 'mic.resume';
+
+// Форматирование даты/длительности и единицы времени.
+const DATE_PART_2DIGIT = '2-digit';
+const MS_PER_SECOND = 1000;
+const SECONDS_PER_MINUTE = 60;
+
+// Максимум int16 для нормировки PCM в диапазон [-1, 1].
+const INT16_MAX = 32768.0;
+
 interface HistoryEntry {
   recording: { id: number; timestamp: number; duration_secs: number };
   transcriptions: Array<{ model_name: string; text: string; transcriber_type: string }>;
@@ -29,17 +50,17 @@ interface RenderOptions {
 }
 
 function fmtDate(ts: number): string {
-  const d = new Date(ts * 1000);
+  const d = new Date(ts * MS_PER_SECOND);
   const locale = i18n.getLanguage() === 'en' ? 'en-US' : 'ru-RU';
   return d.toLocaleString(locale, {
-    day: '2-digit', month: '2-digit', year: 'numeric',
-    hour: '2-digit', minute: '2-digit',
+    day: DATE_PART_2DIGIT, month: DATE_PART_2DIGIT, year: 'numeric',
+    hour: DATE_PART_2DIGIT, minute: DATE_PART_2DIGIT,
   });
 }
 
 function fmtDuration(secs: number): string {
-  const m = Math.floor(secs / 60);
-  const s = secs % 60;
+  const m = Math.floor(secs / SECONDS_PER_MINUTE);
+  const s = secs % SECONDS_PER_MINUTE;
   if (i18n.getLanguage() === 'en') {
     return m > 0 ? `${m}m ${s}s` : `${s}s`;
   }
@@ -101,8 +122,8 @@ async function doRetranscribe(e: Event, onReload: () => Promise<void>): Promise<
     await onReload();
   } catch (err) {
     alert(i18n.t('toast.error') + ': ' + err);
-    btn.textContent = i18n.t('history.recognize_btn');
-    btn.dataset.i18n = 'history.recognize_btn';
+    btn.textContent = i18n.t(I18N_RECOGNIZE_BTN);
+    btn.dataset.i18n = I18N_RECOGNIZE_BTN;
     btn.disabled = false;
   }
 }
@@ -122,8 +143,8 @@ function fillContent(
     contentDiv.className = 'hist-text';
     contentDiv.textContent = opt.text;
   } else if (entry.audio_exists) {
-    contentDiv.innerHTML = `<button class="hist-retranscribe-btn" data-rid="${r.id}" data-type="${opt ? opt.type : 'whisper'}" data-i18n="history.recognize_btn">${i18n.t('history.recognize_btn')}</button>`;
-    contentDiv.querySelector('.hist-retranscribe-btn')?.addEventListener('click', onRetranscribe);
+    contentDiv.innerHTML = `<button class="hist-retranscribe-btn" data-rid="${r.id}" data-type="${opt ? opt.type : 'whisper'}" data-i18n="${I18N_RECOGNIZE_BTN}">${i18n.t(I18N_RECOGNIZE_BTN)}</button>`;
+    contentDiv.querySelector('.hist-retranscribe-btn')?.addEventListener(EVENT_CLICK, onRetranscribe);
   } else {
     contentDiv.innerHTML = `<span style="color:#565f89;font-size:0.8rem;font-style:italic;" data-i18n="history.audio_deleted">${i18n.t('history.audio_deleted')}</span>`;
   }
@@ -132,13 +153,13 @@ function fillContent(
 // Первая строка карточки: дата, длительность + кнопки действий (play/copy/delete).
 function buildMetaRow(entry: HistoryEntry): { metaDiv: HTMLElement; actionsDiv: HTMLElement } {
   const r = entry.recording;
-  const metaDiv = document.createElement('div');
+  const metaDiv = document.createElement(TAG_DIV);
   metaDiv.className = 'hist-meta';
   metaDiv.innerHTML = `
       <span>${fmtDate(r.timestamp)}</span>
       <span>${fmtDuration(r.duration_secs)}</span>
     `;
-  const actionsDiv = document.createElement('div');
+  const actionsDiv = document.createElement(TAG_DIV);
   actionsDiv.className = 'hist-actions';
   actionsDiv.innerHTML = `
       ${entry.audio_exists ? `<button class="hist-btn play" data-i18n-title="history.play" title="${i18n.t('history.play')}" data-rid="${r.id}">
@@ -161,7 +182,7 @@ function buildModelSelect(
   defaultModel: string,
   originalModel: string | null,
 ): HTMLElement {
-  const selectWrap = document.createElement('div');
+  const selectWrap = document.createElement(TAG_DIV);
   selectWrap.className = 'custom-select';
   selectWrap.dataset.value = defaultModel;
   selectWrap.style.margin = '0.4rem 0';
@@ -186,7 +207,7 @@ function renderEntryCard(entry: HistoryEntry, onReload: () => Promise<void>): HT
   const originalModel = firstTrans ? firstTrans.model_name : null;
   const modelOptions = buildModelOptions(trans);
 
-  const div = document.createElement('div');
+  const div = document.createElement(TAG_DIV);
   div.className = 'hist-entry';
 
   const { metaDiv, actionsDiv } = buildMetaRow(entry);
@@ -212,13 +233,13 @@ function renderEntryCard(entry: HistoryEntry, onReload: () => Promise<void>): HT
   });
 
   // Копировать
-  actionsDiv.querySelector('.hist-btn.copy')?.addEventListener('click', async () => {
+  actionsDiv.querySelector('.hist-btn.copy')?.addEventListener(EVENT_CLICK, async () => {
     const textEl = div.querySelector('.hist-text');
     if (textEl) await navigator.clipboard.writeText(textEl.textContent || '');
   });
 
   // Удалить
-  actionsDiv.querySelector('.hist-btn.delete')?.addEventListener('click', async () => {
+  actionsDiv.querySelector('.hist-btn.delete')?.addEventListener(EVENT_CLICK, async () => {
     await invoke('delete_history_entry', { recordingId: r.id });
     await onReload();
   });
@@ -226,7 +247,7 @@ function renderEntryCard(entry: HistoryEntry, onReload: () => Promise<void>): HT
   // Воспроизвести запись
   const playBtn = actionsDiv.querySelector<HTMLButtonElement>('.hist-btn.play');
   if (playBtn) {
-    playBtn.addEventListener('click', () => playAudio(parseInt(playBtn.dataset.rid || '0'), playBtn));
+    playBtn.addEventListener(EVENT_CLICK, () => playAudio(parseInt(playBtn.dataset.rid || '0'), playBtn));
   }
 
   return div;
@@ -237,21 +258,26 @@ function renderPagination(opts: RenderOptions): void {
   const { total, perPage, currentPage, histPagination, histPrev, histNext, histPageInfo } = opts;
   const totalPages = Math.ceil(total / perPage);
   if (totalPages > 1) {
-    histPagination.classList.add('visible');
+    histPagination.classList.add(CLASS_VISIBLE);
     histPrev.disabled = currentPage === 0;
     histNext.disabled = currentPage >= totalPages - 1;
     histPageInfo.textContent = i18n.t('history.page', { current: currentPage + 1, total: totalPages });
   } else {
-    histPagination.classList.remove('visible');
+    histPagination.classList.remove(CLASS_VISIBLE);
   }
 }
 
+/**
+ * Рисует список записей истории: очищает контейнер, показывает empty-state
+ * или карточки, инициализирует custom-select'ы одним проходом (O(N), не O(N²))
+ * и обновляет пагинацию.
+ */
 export function renderHistoryEntries(opts: RenderOptions): void {
   const { entries, historyList, historyEmpty, histPagination, onReload } = opts;
   historyList.innerHTML = '';
   if (entries.length === 0) {
     historyEmpty.style.display = 'block';
-    histPagination.classList.remove('visible');
+    histPagination.classList.remove(CLASS_VISIBLE);
     return;
   }
   historyEmpty.style.display = 'none';
@@ -285,12 +311,16 @@ interface PlayerState {
 
 let currentPlayer: PlayerState | null = null;
 
+/**
+ * Останавливает текущее воспроизведение аудио (Web Audio): закрывает
+ * AudioContext, возвращает иконку play и убирает кнопку паузы.
+ */
 export function stopCurrentPlayer(): void {
   if (!currentPlayer) return;
   try { currentPlayer.source.stop(); } catch { /* already stopped */ }
   void currentPlayer.ctx.close();
   currentPlayer.playBtn.innerHTML = SVG_PLAY;
-  currentPlayer.playBtn.classList.remove('playing');
+  currentPlayer.playBtn.classList.remove(CLASS_PLAYING);
   if (currentPlayer.pauseBtn) currentPlayer.pauseBtn.remove();
   currentPlayer = null;
 }
@@ -305,7 +335,7 @@ async function playAudio(recordingId: number, playBtn: HTMLButtonElement): Promi
   stopCurrentPlayer();
 
   playBtn.innerHTML = SVG_STOP;
-  playBtn.classList.add('playing');
+  playBtn.classList.add(CLASS_PLAYING);
 
   try {
     const result = await invoke<{ data: string; sample_rate: number }>('get_audio_data', { recordingId });
@@ -319,7 +349,7 @@ async function playAudio(recordingId: number, playBtn: HTMLButtonElement): Promi
     const buffer = audioCtx.createBuffer(1, numSamples, result.sample_rate);
     const channel = buffer.getChannelData(0);
     for (let i = 0; i < numSamples; i++) {
-      channel[i] = view.getInt16(i * 2, true) / 32768.0;
+      channel[i] = view.getInt16(i * 2, true) / INT16_MAX;
     }
 
     const source = audioCtx.createBufferSource();
@@ -329,25 +359,25 @@ async function playAudio(recordingId: number, playBtn: HTMLButtonElement): Promi
     // Кнопка паузы — вставляем перед play/stop
     const pauseBtn = document.createElement('button');
     pauseBtn.className = 'hist-btn play';
-    pauseBtn.title = i18n.t('mic.pause');
-    pauseBtn.dataset.i18nTitle = 'mic.pause';
+    pauseBtn.title = i18n.t(I18N_MIC_PAUSE);
+    pauseBtn.dataset.i18nTitle = I18N_MIC_PAUSE;
     pauseBtn.innerHTML = SVG_PAUSE;
     playBtn.parentNode?.insertBefore(pauseBtn, playBtn);
 
     let paused = false;
-    pauseBtn.addEventListener('click', () => {
+    pauseBtn.addEventListener(EVENT_CLICK, () => {
       if (!currentPlayer) return;
       if (paused) {
         void audioCtx.resume();
         pauseBtn.innerHTML = SVG_PAUSE;
-        pauseBtn.title = i18n.t('mic.pause');
-        pauseBtn.dataset.i18nTitle = 'mic.pause';
+        pauseBtn.title = i18n.t(I18N_MIC_PAUSE);
+        pauseBtn.dataset.i18nTitle = I18N_MIC_PAUSE;
         paused = false;
       } else {
         void audioCtx.suspend();
         pauseBtn.innerHTML = SVG_RESUME;
-        pauseBtn.title = i18n.t('mic.resume');
-        pauseBtn.dataset.i18nTitle = 'mic.resume';
+        pauseBtn.title = i18n.t(I18N_MIC_RESUME);
+        pauseBtn.dataset.i18nTitle = I18N_MIC_RESUME;
         paused = true;
       }
     });
@@ -362,7 +392,7 @@ async function playAudio(recordingId: number, playBtn: HTMLButtonElement): Promi
     source.start();
   } catch (e) {
     playBtn.innerHTML = SVG_PLAY;
-    playBtn.classList.remove('playing');
+    playBtn.classList.remove(CLASS_PLAYING);
     console.error('Ошибка воспроизведения:', e);
   }
 }

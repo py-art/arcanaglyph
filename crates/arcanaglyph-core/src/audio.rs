@@ -2,9 +2,10 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::borrow::Cow;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc as std_mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::info;
@@ -30,7 +31,8 @@ pub fn default_input_device_name() -> Option<String> {
     }
     // Fallback на cpal
     let host = cpal::default_host();
-    host.default_input_device().and_then(|d| d.name().ok())
+    host.default_input_device()
+        .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()))
 }
 
 /// Парсит вывод `wpctl inspect @DEFAULT_AUDIO_SOURCE@` и возвращает `node.description`.
@@ -125,6 +127,11 @@ fn apply_mic_gain(raw: &[i16], gain: f32) -> Cow<'_, [i16]> {
     }
 }
 
+/// Полная шкала RMS: при таком и выше RMS уровень считается максимальным.
+const RMS_FULL_SCALE: f64 = 3000.0;
+/// Максимум шкалы уровня громкости (проценты).
+const LEVEL_PERCENT_MAX: f64 = 100.0;
+
 /// RMS → уровень громкости 0..100 (для индикатора и VAD через `audio_level`).
 /// Пустой вход → `0`. Чистая функция.
 fn compute_rms_level(data: &[i16]) -> u32 {
@@ -133,12 +140,12 @@ fn compute_rms_level(data: &[i16]) -> u32 {
     }
     let sum_sq: f64 = data.iter().map(|&s| (s as f64) * (s as f64)).sum();
     let rms = (sum_sq / data.len() as f64).sqrt();
-    ((rms / 3000.0).min(1.0) * 100.0) as u32
+    ((rms / RMS_FULL_SCALE).min(1.0) * LEVEL_PERCENT_MAX) as u32
 }
 
 /// Колбэк ошибок cpal-потока. Вынесен в fn (fn-item Copy) — чтобы переиспользовать
 /// в нескольких `build_input_stream` без проблем с move замыкания.
-fn stream_err_cb(err: cpal::StreamError) {
+fn stream_err_cb(err: cpal::Error) {
     tracing::error!("Ошибка в аудиопотоке: {}", err);
 }
 
@@ -166,12 +173,15 @@ fn downmix_f32(raw: &[f32], channels: u16) -> Vec<i16> {
         .collect()
 }
 
+/// Середина диапазона u16-сэмплов (DC offset) при сведении в i16.
+const U16_SAMPLE_MIDPOINT: i32 = 32768;
+
 /// Сводит интерливленные N-канальные u16-сэмплы (центр 32768) в моно i16.
 /// Чистая функция (тестируема).
 fn downmix_u16(raw: &[u16], channels: u16) -> Vec<i16> {
     let ch = channels.max(1) as usize;
     raw.chunks_exact(ch)
-        .map(|frame| (frame.iter().map(|&s| s as i32 - 32768).sum::<i32>() / ch as i32) as i16)
+        .map(|frame| (frame.iter().map(|&s| s as i32 - U16_SAMPLE_MIDPOINT).sum::<i32>() / ch as i32) as i16)
         .collect()
 }
 
@@ -258,6 +268,9 @@ impl CaptureSinks {
             buf.extend_from_slice(&data);
         }
         if let Some(tx) = &self.vosk_tx {
+            // Err = Vosk-поток уже завершился и стриминг больше не нужен. В
+            // realtime-колбэке захвата ошибку ещё и не логируем: это лишняя
+            // работа на аудио-потоке, а данные просто отбрасываются.
             let _ = tx.send(data.to_vec());
         }
     }
@@ -275,12 +288,12 @@ fn try_build_preferred_stream(
 ) -> Result<Option<cpal::Stream>, ArcanaError> {
     let preferred = cpal::StreamConfig {
         channels: 1,
-        sample_rate: cpal::SampleRate(sample_rate),
+        sample_rate,
         buffer_size: cpal::BufferSize::Default,
     };
     let sinks = sinks.clone();
     match device.build_input_stream(
-        &preferred,
+        preferred,
         move |raw: &[i16], _: &cpal::InputCallbackInfo| sinks.process(raw),
         stream_err_cb,
         None,
@@ -312,7 +325,7 @@ fn build_native_stream(device: &cpal::Device, sinks: &CaptureSinks) -> Result<(c
         .map_err(|e| ArcanaError::AudioDevice(format!("Не удалось получить конфиг устройства: {}", e)))?;
     let sample_format = supported.sample_format();
     let device_channels = supported.channels();
-    let actual_rate = supported.sample_rate().0;
+    let actual_rate = supported.sample_rate();
     let cfg: cpal::StreamConfig = supported.config();
     info!(
         "Аудио-конфиг устройства: {} кан., {} Гц, формат {:?} → сведение в моно i16",
@@ -323,7 +336,7 @@ fn build_native_stream(device: &cpal::Device, sinks: &CaptureSinks) -> Result<(c
         cpal::SampleFormat::I16 => {
             let sinks = sinks.clone();
             device.build_input_stream(
-                &cfg,
+                cfg,
                 move |raw: &[i16], _: &cpal::InputCallbackInfo| {
                     let mono = downmix_i16(raw, device_channels);
                     sinks.process(&mono);
@@ -335,7 +348,7 @@ fn build_native_stream(device: &cpal::Device, sinks: &CaptureSinks) -> Result<(c
         cpal::SampleFormat::F32 => {
             let sinks = sinks.clone();
             device.build_input_stream(
-                &cfg,
+                cfg,
                 move |raw: &[f32], _: &cpal::InputCallbackInfo| {
                     let mono = downmix_f32(raw, device_channels);
                     sinks.process(&mono);
@@ -347,7 +360,7 @@ fn build_native_stream(device: &cpal::Device, sinks: &CaptureSinks) -> Result<(c
         cpal::SampleFormat::U16 => {
             let sinks = sinks.clone();
             device.build_input_stream(
-                &cfg,
+                cfg,
                 move |raw: &[u16], _: &cpal::InputCallbackInfo| {
                     let mono = downmix_u16(raw, device_channels);
                     sinks.process(&mono);
@@ -452,6 +465,21 @@ struct LoopState {
     last_speech: Instant,
 }
 
+impl LoopState {
+    /// Свежее состояние цикла на старте записи.
+    fn new() -> Self {
+        Self {
+            paused: false,
+            has_output: false,
+            segment_printed: 0,
+            max_partial_len: 0,
+            last_growth: Instant::now(),
+            speech_detected: false,
+            last_speech: Instant::now(),
+        }
+    }
+}
+
 /// Иммутабельный control-контекст шага цикла записи: сам cpal-поток (пауза/возобновление),
 /// счётчик уровня (обнуляется на паузе / читается для VAD) и debug-флаг вывода. Собран в
 /// один объект, чтобы шаги цикла (`handle_command`/`resume`/`pause`/`pump`) не принимали
@@ -522,7 +550,8 @@ fn pause_recording(ctx: RecordCtx, state: &mut LoopState) -> Result<(), ArcanaEr
 
 /// Останавливает поток, проверяет «мёртвый» микрофон, шлёт Transcribing-event,
 /// транскрибирует собранные сэмплы, сохраняет raw-кэш и собирает `RecordResult`.
-/// Вынесено из `record_and_transcribe` (пост-loop фаза).
+/// Вынесено из `record_and_transcribe` (пост-loop фаза); этапы разнесены по
+/// приватным помощникам ниже.
 fn finalize_transcription(
     handles: &CaptureHandles,
     transcriber: &dyn Transcriber,
@@ -532,13 +561,48 @@ fn finalize_transcription(
     state: &LoopState,
     recording_start: Instant,
 ) -> Result<RecordResult, ArcanaError> {
-    if params.debug && state.has_output {
+    let recording_duration = stop_capture(handles, channels, state, params.debug, recording_start)?;
+    warn_if_mic_silent(handles);
+    notify_transcribing(channels);
+
+    let samples = lock_captured_samples(handles)?;
+    let result_text = transcribe_and_report(
+        transcriber,
+        &samples,
+        handles.capture_sample_rate,
+        streaming,
+        params.debug,
+        recording_duration,
+    )?;
+
+    let audio_path = save_recording_to_cache(params, &samples);
+
+    Ok(RecordResult {
+        text: result_text,
+        audio_path: audio_path.to_string_lossy().to_string(),
+        duration_secs: recording_duration.as_secs() as u32,
+    })
+}
+
+/// Останавливает cpal-поток после записи: гасит индикатор уровня, best-effort
+/// возобновляет поток с паузы (его всё равно останавливает `pause` ниже),
+/// закрывает debug-строку и возвращает длительность записи.
+fn stop_capture(
+    handles: &CaptureHandles,
+    channels: &RecordChannels,
+    state: &LoopState,
+    debug: bool,
+    recording_start: Instant,
+) -> Result<Duration, ArcanaError> {
+    if debug && state.has_output {
         eprintln!();
     }
     eprintln!("[Запись остановлена]");
     channels.audio_level.store(0, Ordering::Relaxed);
 
     if state.paused {
+        // Best-effort возобновление перед остановкой: поток всё равно
+        // останавливается pause() ниже, а его ошибка пробрасывается.
         let _ = handles.stream.play();
     }
     handles
@@ -551,8 +615,12 @@ fn finalize_transcription(
         "Запись завершена за {:.1}с. Начинаю транскрибацию...",
         recording_duration.as_secs_f64()
     );
+    Ok(recording_duration)
+}
 
-    // Проверяем, приходил ли звук с микрофона
+/// Предупреждает, если за время записи от микрофона не пришло ни одного кадра
+/// (микрофон не подключён или выбрано неверное устройство).
+fn warn_if_mic_silent(handles: &CaptureHandles) {
     let frames = handles.audio_frames_received.load(Ordering::Relaxed);
     if frames == 0 {
         tracing::warn!(
@@ -560,28 +628,44 @@ fn finalize_transcription(
         );
         eprintln!("[Ошибка] Микрофон не захватил звук. Проверьте подключение и настройки аудиоустройства.");
     }
+}
 
-    // Отправляем событие "Транскрибация..." для UI
+/// Отправляет UI-событие «Транскрибация...». `Err` = нет подписчиков
+/// (event loop не запущен/уже закрыт) — штатная ситуация, поэтому игнорируется.
+fn notify_transcribing(channels: &RecordChannels) {
     let _ = channels.event_tx.send(EngineEvent::Transcribing);
+}
 
-    // Получаем собранные сэмплы
-    let samples = handles
+/// Забирает сэмплы, накопленные за запись, под мьютексом.
+fn lock_captured_samples(handles: &CaptureHandles) -> Result<MutexGuard<'_, Vec<i16>>, ArcanaError> {
+    handles
         .all_samples
         .lock()
-        .map_err(|e| ArcanaError::Internal(format!("Mutex отравлен: {}", e)))?;
+        .map_err(|e| ArcanaError::Internal(format!("Mutex отравлен: {}", e)))
+}
 
-    let transcription_start = std::time::Instant::now();
-    // Для streaming (Vosk) — данные уже обработаны через accept_waveform, передаём пустой slice
-    // Для batch (Whisper) — передаём все сэмплы
-    let transcribe_samples = if streaming { &[][..] } else { &samples[..] };
-    // Передаём РЕАЛЬНУЮ частоту захвата (обычно == params.sample_rate, но при
-    // fallback на родной конфиг устройства может отличаться) — иначе ресэмплинг
-    // до 16 кГц в препроцессинге исказил бы аудио.
-    let result_text = transcriber.transcribe(transcribe_samples, handles.capture_sample_rate)?;
+/// Транскрибирует записанные сэмплы, сбрасывает движок и печатает результат
+/// (debug-вывод и INFO-лог с длительностями записи и распознавания).
+/// Для streaming (Vosk) данные уже обработаны через accept_waveform, поэтому
+/// передаётся пустой slice; для batch (Whisper) — все сэмплы.
+/// Частота — РЕАЛЬНАЯ частота захвата (обычно == params.sample_rate, но при
+/// fallback на родной конфиг устройства может отличаться) — иначе ресэмплинг
+/// до 16 кГц в препроцессинге исказил бы аудио.
+fn transcribe_and_report(
+    transcriber: &dyn Transcriber,
+    samples: &[i16],
+    capture_sample_rate: u32,
+    streaming: bool,
+    debug: bool,
+    recording_duration: Duration,
+) -> Result<String, ArcanaError> {
+    let transcription_start = Instant::now();
+    let transcribe_samples = if streaming { &[][..] } else { samples };
+    let result_text = transcriber.transcribe(transcribe_samples, capture_sample_rate)?;
     let transcription_duration = transcription_start.elapsed();
     transcriber.reset();
 
-    if params.debug {
+    if debug {
         eprintln!("─────────────────────────────────────────");
         eprintln!(
             "[Результат] {} ({:.1}с)",
@@ -596,22 +680,19 @@ fn finalize_transcription(
         transcription_duration.as_secs_f64(),
         result_text
     );
+    Ok(result_text)
+}
 
-    // Сохраняем аудио в кэш для повторной транскрибации другой моделью
+/// Сохраняет аудио записи в кэш для повторной транскрибации другой моделью и
+/// возвращает путь к файлу. Ошибка сохранения только логируется.
+fn save_recording_to_cache(params: &RecordParams, samples: &[i16]) -> PathBuf {
     let timestamp = chrono::Utc::now().timestamp();
     let audio_filename = format!("{}.raw", timestamp);
     let audio_path = params.audio_cache_dir.join(&audio_filename);
-    if let Err(e) = save_raw_audio(&audio_path, &samples) {
+    if let Err(e) = save_raw_audio(&audio_path, samples) {
         tracing::warn!("Не удалось сохранить аудио в кэш: {}", e);
     }
-
-    let duration_secs = recording_duration.as_secs() as u32;
-
-    Ok(RecordResult {
-        text: result_text,
-        audio_path: audio_path.to_string_lossy().to_string(),
-        duration_secs,
-    })
+    audio_path
 }
 
 /// Скармливает streaming-транскрайберу все сэмплы, накопленные в vosk-канале.
@@ -658,6 +739,9 @@ fn pump_audio_progress(handles: &CaptureHandles, transcriber: &dyn Transcriber, 
     }
 }
 
+/// Уровень громкости (0..100), выше которого кадр считается речью (VAD).
+const SPEECH_LEVEL_THRESHOLD: u32 = 5;
+
 /// Обновляет VAD-трекинг речи по текущему уровню (>5 = речь) и возвращает причину
 /// авто-стопа, если она наступила. Чистое решение делегируется `should_stop_on_silence`.
 fn track_speech_and_check_stop(
@@ -667,7 +751,7 @@ fn track_speech_and_check_stop(
     silence_timeout: Duration,
     state: &mut LoopState,
 ) -> Option<StopReason> {
-    if audio_level.load(Ordering::Relaxed) > 5 {
+    if audio_level.load(Ordering::Relaxed) > SPEECH_LEVEL_THRESHOLD {
         state.speech_detected = true;
         state.last_speech = Instant::now();
     }
@@ -693,12 +777,17 @@ fn track_speech_and_check_stop(
 /// сэмплы — начало фразы не теряется. Счётчик растёт на любом непустом буфере
 /// (см. `process_captured`), поэтому рабочий-но-тихий микрофон (аппаратное
 /// шумоподавление) проходит сразу, а не ждёт первого слова.
+/// Число опросов грейс-окна живости микрофона (15 × 100 мс ≈ 1.5 с).
+const MIC_ALIVE_ATTEMPTS: u32 = 15;
+/// Пауза между опросами живости микрофона.
+const MIC_ALIVE_POLL_MS: u64 = 100;
+
 fn ensure_mic_alive(handles: &CaptureHandles, device_name: &str) -> Result<(), ArcanaError> {
-    for _ in 0..15 {
+    for _ in 0..MIC_ALIVE_ATTEMPTS {
         if handles.audio_frames_received.load(Ordering::Relaxed) > 0 {
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(MIC_ALIVE_POLL_MS));
     }
     Err(ArcanaError::AudioDevice(mic_silent_message(device_name)))
 }
@@ -714,36 +803,9 @@ pub fn record_and_transcribe(
     transcriber: &dyn Transcriber,
 ) -> Result<RecordResult, ArcanaError> {
     let recording_start = std::time::Instant::now();
-    let device_name = default_input_device_name().unwrap_or_else(|| "неизвестно".into());
-    info!("Микрофон: {}", device_name);
-    info!("Начинаю запись...");
+    let (handles, streaming) = start_capture(transcriber, &params, &channels.audio_level)?;
 
-    let streaming = transcriber.supports_streaming();
-    // Настройка и запуск cpal-потока вынесены в build_capture_stream.
-    let handles = build_capture_stream(
-        params.sample_rate,
-        params.mic_gain,
-        streaming,
-        Arc::clone(&channels.audio_level),
-    )?;
-
-    ensure_mic_alive(&handles, &device_name)?;
-    info!("Микрофон '{}' работает", device_name);
-    info!("Идет запись... (нажмите хоткей для останова или ждите таймаут)");
-
-    let silence_timeout = Duration::from_secs(params.silence_timeout_secs);
-    // VAD: авто-стоп при тишине после речи
-    let vad_timeout = Duration::from_secs(params.vad_silence_secs);
-
-    let mut state = LoopState {
-        paused: false,
-        has_output: false,
-        segment_printed: 0,
-        max_partial_len: 0,
-        last_growth: Instant::now(),
-        speech_detected: false,
-        last_speech: Instant::now(),
-    };
+    let mut state = LoopState::new();
 
     if params.debug {
         eprint!("[Запись] ");
@@ -756,36 +818,7 @@ pub fn record_and_transcribe(
         debug: params.debug,
     };
 
-    loop {
-        // Проверяем команды (неблокирующий). true → остановить запись.
-        if handle_command(&channels.cmd_rx, ctx, &mut state)? {
-            break;
-        }
-
-        // Во время паузы не обрабатываем partial и не считаем тишину
-        if state.paused {
-            thread::sleep(Duration::from_millis(200));
-            continue;
-        }
-
-        // Шаг прогресса: streaming partial / batch silence-timer.
-        pump_audio_progress(&handles, transcriber, ctx, &mut state);
-
-        // Авто-стоп: VAD (речь + тишина) или общий таймаут безопасности.
-        match track_speech_and_check_stop(&channels.audio_level, &params, vad_timeout, silence_timeout, &mut state) {
-            Some(StopReason::Vad) => {
-                info!("VAD: авто-стоп (речь обнаружена, тишина {}с).", params.vad_silence_secs);
-                break;
-            }
-            Some(StopReason::Timeout) => {
-                info!("Запись останавливается по таймауту ({}с).", params.silence_timeout_secs);
-                break;
-            }
-            None => {}
-        }
-
-        thread::sleep(Duration::from_millis(200));
-    }
+    run_record_loop(&handles, &channels, transcriber, &params, ctx, &mut state)?;
 
     finalize_transcription(
         &handles,
@@ -796,6 +829,81 @@ pub fn record_and_transcribe(
         &state,
         recording_start,
     )
+}
+
+/// Открывает cpal-поток с default-микрофона и дожидается первого кадра
+/// (грейс-окно живости). Возвращает handles и признак streaming-движка.
+fn start_capture(
+    transcriber: &dyn Transcriber,
+    params: &RecordParams,
+    audio_level: &Arc<AtomicU32>,
+) -> Result<(CaptureHandles, bool), ArcanaError> {
+    let device_name = default_input_device_name().unwrap_or_else(|| "неизвестно".into());
+    info!("Микрофон: {}", device_name);
+    info!("Начинаю запись...");
+
+    let streaming = transcriber.supports_streaming();
+    // Настройка и запуск cpal-потока вынесены в build_capture_stream.
+    let handles = build_capture_stream(params.sample_rate, params.mic_gain, streaming, Arc::clone(audio_level))?;
+
+    ensure_mic_alive(&handles, &device_name)?;
+    info!("Микрофон '{}' работает", device_name);
+    info!("Идет запись... (нажмите хоткей для останова или ждите таймаут)");
+    Ok((handles, streaming))
+}
+
+/// Пауза тика control-loop записи (проверка команд, прогресс, авто-стоп).
+const RECORD_LOOP_TICK_MS: u64 = 200;
+
+/// Крутит control-loop записи до команды останова, VAD-авто-стопа или общего
+/// таймаута. Вынесено из `record_and_transcribe`, чтобы сессия читалась как
+/// подготовка → цикл → финализация.
+fn run_record_loop(
+    handles: &CaptureHandles,
+    channels: &RecordChannels,
+    transcriber: &dyn Transcriber,
+    params: &RecordParams,
+    ctx: RecordCtx,
+    state: &mut LoopState,
+) -> Result<(), ArcanaError> {
+    let silence_timeout = Duration::from_secs(params.silence_timeout_secs);
+    // VAD: авто-стоп при тишине после речи
+    let vad_timeout = Duration::from_secs(params.vad_silence_secs);
+
+    loop {
+        // Проверяем команды (неблокирующий). true → остановить запись.
+        if handle_command(&channels.cmd_rx, ctx, state)? {
+            break;
+        }
+
+        // Во время паузы не обрабатываем partial и не считаем тишину
+        if state.paused {
+            thread::sleep(Duration::from_millis(RECORD_LOOP_TICK_MS));
+            continue;
+        }
+
+        // Шаг прогресса: streaming partial / batch silence-timer.
+        pump_audio_progress(handles, transcriber, ctx, state);
+
+        // Авто-стоп: VAD (речь + тишина) или общий таймаут безопасности.
+        if let Some(reason) =
+            track_speech_and_check_stop(&channels.audio_level, params, vad_timeout, silence_timeout, state)
+        {
+            log_stop_reason(reason, params);
+            break;
+        }
+
+        thread::sleep(Duration::from_millis(RECORD_LOOP_TICK_MS));
+    }
+    Ok(())
+}
+
+/// Пишет в лог причину авто-остановки записи.
+fn log_stop_reason(reason: StopReason, params: &RecordParams) {
+    match reason {
+        StopReason::Vad => info!("VAD: авто-стоп (речь обнаружена, тишина {}с).", params.vad_silence_secs),
+        StopReason::Timeout => info!("Запись останавливается по таймауту ({}с).", params.silence_timeout_secs),
+    }
 }
 
 /// Сохраняет сырые i16 сэмплы в файл

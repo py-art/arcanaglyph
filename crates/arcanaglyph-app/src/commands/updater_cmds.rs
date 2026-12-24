@@ -1,12 +1,23 @@
 // crates/arcanaglyph-app/src/commands/updater_cmds.rs
 //
 // Команды UI-баннера обновлений: ручная проверка, dismiss, открытие release
-// notes, запуск установки `install.sh` в внешнем терминале, restart_app.
+// notes, безопасная установка скачанного артефакта (проверка SHA-256, без
+// install.sh; системный .deb — через системный polkit-диалог pkexec, с
+// fallback на ручную команду), restart_app.
 // Реальное обновление state крутится в `crate::updater` — здесь только Tauri-обёртки.
 
 use crate::updater;
 use arcanaglyph_core::history::HistoryDB;
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+
+/// Имя asset'а с контрольными суммами Linux-артефактов в релизе GitHub.
+#[cfg(target_os = "linux")]
+const SUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+/// Имя asset'а с контрольными суммами Windows-установщика в релизе GitHub.
+#[cfg(target_os = "windows")]
+const SUMS_ASSET_NAME: &str = "SHA256SUMS-windows.txt";
 
 /// Tauri-команда: ручная проверка обновлений (кнопка в About). Делает
 /// HTTP-запрос к GitHub API, обновляет state, возвращает UpdateInfo
@@ -55,78 +66,54 @@ pub fn open_release_notes(url: String) -> Result<(), String> {
     open_url(&url)
 }
 
-/// Возвращает первый найденный terminal-emulator из known list.
-/// Использует `<term> --version` спавн-проверку (без `which` crate).
-/// Linux-only: на Windows/macOS in-app установки через терминал нет.
-#[cfg(target_os = "linux")]
-fn detect_terminal() -> Option<&'static str> {
-    const TERMINALS: &[&str] = &["gnome-terminal", "konsole", "kitty", "alacritty", "tilix", "xterm"];
-    for &t in TERMINALS {
-        let ok = std::process::Command::new(t)
-            .arg("--version")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok {
-            return Some(t);
-        }
+/// Общий каркас установки: выставляет applying-метку ДО любых сетевых/IO
+/// операций и откатывает её при ошибке, чтобы баннер не залип в
+/// applying-режиме без реально начавшейся установки. Используется Linux- и
+/// Windows-ветками `apply_update`.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+async fn with_applying<F>(db: &HistoryDB, version: &str, apply: F) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    updater::set_applying(db, version).map_err(|e| e.to_string())?;
+    let result = apply.await;
+    if result.is_err() {
+        updater::clear_applying_logged(db);
     }
-    None
+    result
 }
 
-/// Per-terminal CLI-аргументы для запуска `bash -c <cmd>`.
-#[cfg(target_os = "linux")]
-fn terminal_args(terminal: &str, bash_cmd: &str) -> Vec<String> {
-    let cmd = bash_cmd.to_string();
-    match terminal {
-        // gnome-terminal/tilix принимают подкоманду после `--`.
-        "gnome-terminal" | "tilix" => {
-            vec!["--".into(), "bash".into(), "-c".into(), cmd]
-        }
-        // konsole закрывает окно сразу после exit команды без --noclose.
-        "konsole" => vec!["--noclose".into(), "-e".into(), "bash".into(), "-c".into(), cmd],
-        // kitty / alacritty / xterm: -e и далее команда + args.
-        _ => vec!["-e".into(), "bash".into(), "-c".into(), cmd],
-    }
-}
-
-/// Tauri-команда: запустить установку новой версии. Скачиваем install.sh
-/// в temp-файл, спавним терминал с `bash <tmp>` (не `curl|bash` — это
-/// устраняет PTY-passthrough проблемы для sudo внутри install.sh).
-/// При отсутствии терминала возвращаем ошибку с инструкцией для UI.
+/// Tauri-команда: запустить установку новой версии.
 ///
-/// `latest_version` пишется в `UpdateState.applying_version` ДО спавна
-/// терминала: UI на этом основании переключается в applying-режим и
-/// сохраняет его между перезапусками (пока `APP_VERSION` не догонит).
+/// Windows: скачивает .exe последнего релиза, сверяет SHA-256 с
+/// `SHA256SUMS-windows.txt`, запускает установщик и выходит из приложения.
+/// Linux user-space (AppImage / `$HOME/.local`): без sudo скачивает свежий
+/// AppImage, сверяет SHA-256 с `SHA256SUMS.txt`, атомарно заменяет файл и
+/// ставит ready-флаг. Linux системная (.deb): скачивает .deb в ~/Downloads с
+/// проверкой SHA-256 и устанавливает через `pkexec apt-get install -y <путь>`
+/// (системный polkit-диалог с паролем); если pkexec недоступен — показывает
+/// инструкцию ручной установки (`sudo apt install <путь>`).
+/// macOS: открывает страницу релиза в браузере.
 #[tauri::command]
 pub async fn apply_update(
     latest_version: String,
     app: tauri::AppHandle,
     history_db: tauri::State<'_, Arc<HistoryDB>>,
 ) -> Result<(), String> {
-    // Windows: авто-скачивание .exe-установщика и запуск, затем выход из
-    // приложения — NSIS (currentUser, без админ-прав) заменит файлы запущенного
-    // процесса. applying-метку выставляем как на Linux: переживёт в SQLite и
-    // очистится после апдейта, когда APP_VERSION догонит её.
+    // Windows: авто-скачивание .exe-установщика с проверкой SHA-256 и запуск,
+    // затем выход из приложения — NSIS (currentUser, без админ-прав) заменит
+    // файлы запущенного процесса. applying-метку выставляем как на Linux:
+    // переживёт в SQLite и очистится после апдейта, когда APP_VERSION догонит её.
     #[cfg(target_os = "windows")]
     {
-        updater::set_applying(history_db.inner(), &latest_version).map_err(|e| e.to_string())?;
-        return match apply_update_windows().await {
-            Ok(()) => {
-                // Установщик запущен (независимый процесс — переживёт exit).
-                // Выходим, чтобы разблокировать файлы для установки.
-                app.exit(0);
-                Ok(())
-            }
-            Err(e) => {
-                // Не дошли до запуска — снимаем applying, иначе баннер залипнет.
-                let _ = updater::clear_applying(history_db.inner());
-                Err(e)
-            }
-        };
+        return with_applying(history_db.inner(), &latest_version, async {
+            apply_update_windows().await?;
+            // Установщик запущен (независимый процесс — переживёт exit).
+            // Выходим, чтобы разблокировать файлы для установки.
+            app.exit(0);
+            Ok(())
+        })
+        .await;
     }
 
     // macOS: in-app установки пока нет — открываем страницу релиза в браузере,
@@ -139,184 +126,276 @@ pub async fn apply_update(
         return open_url(&url);
     }
 
-    // Linux: запускаем install.sh во внешнем терминале.
+    // Linux: user-space AppImage заменяем сами без sudo, системный .deb
+    // ставим через pkexec (polkit-диалог), с проверкой SHA-256 и fallback на
+    // ручную установку.
     #[cfg(target_os = "linux")]
     {
-        let _ = &app;
-        // Помечаем applying ДО любых сетевых/IO операций — UI получает
-        // мгновенный переход в applying-режим и persistent state на случай
-        // повторного запуска приложения до restart.
-        updater::set_applying(history_db.inner(), &latest_version).map_err(|e| e.to_string())?;
-
-        // Если ниже что-то падает — откатываем applying, иначе баннер
-        // залипнет в applying-режиме без реально начавшейся установки.
-        let result = apply_update_inner().await;
-        if result.is_err() {
-            let _ = updater::clear_applying(history_db.inner());
-        }
-        result
+        return apply_update_linux(&app, &latest_version, history_db.inner()).await;
     }
 }
 
+/// Linux-ветка `apply_update`: выбирает сценарий по способу установки.
 #[cfg(target_os = "linux")]
-async fn apply_update_inner() -> Result<(), String> {
-    let terminal = detect_terminal().ok_or_else(|| {
-        format!(
-            "Терминал не найден. Запустите вручную:\n  curl -fsSL {} | bash",
-            updater::INSTALL_URL
-        )
-    })?;
-
-    // Скачиваем install.sh. build_http_client сам подставит системный прокси,
-    // если он настроен (за фаерволом raw.githubusercontent.com может быть
-    // доступен только через прокси — без него `send()` падает с
-    // "error sending request"). Ошибку логируем в WARN: до этого фикса она
-    // уходила только в UI-тост, а в файловом логе было пусто.
-    tracing::info!("Установка обновления: скачиваю install.sh ({})", updater::INSTALL_URL);
-    let body = crate::net::build_http_client(30)
-        .map_err(|e| format!("HTTP client: {e}"))?
-        .get(updater::INSTALL_URL)
-        .send()
-        .await
-        .map_err(|e| {
-            let msg = format!("Скачивание install.sh: {e}");
-            tracing::warn!("{msg}");
-            msg
-        })?
-        .error_for_status()
-        .map_err(|e| format!("install.sh HTTP: {e}"))?
-        .text()
-        .await
-        .map_err(|e| format!("Чтение install.sh: {e}"))?;
-
-    // Сохраняем во временный файл (.sh suffix для удобства, не функционально).
-    let tmp = tempfile::Builder::new()
-        .prefix("arcanaglyph-update-")
-        .suffix(".sh")
-        .tempfile()
-        .map_err(|e| format!("tempfile: {e}"))?;
-    use std::io::Write;
-    {
-        let mut handle = tmp.as_file();
-        handle
-            .write_all(body.as_bytes())
-            .map_err(|e| format!("Запись install.sh: {e}"))?;
+async fn apply_update_linux(app: &tauri::AppHandle, latest_version: &str, db: &HistoryDB) -> Result<(), String> {
+    match updater::install::linux_install_mode() {
+        updater::install::LinuxInstallMode::UserAppImage { target } => {
+            with_applying(db, latest_version, apply_update_linux_appimage(target)).await
+        }
+        // Системный .deb: ставим через pkexec (polkit-диалог). applying-метку
+        // ведём через with_applying: успех оставляет её (UI ждёт ready-флаг и
+        // «Перезапустить»), ошибка/отмена снимает через clear_applying_logged.
+        updater::install::LinuxInstallMode::SystemDeb => {
+            with_applying(db, latest_version, apply_update_linux_deb(app)).await
+        }
     }
-    // .keep() оставляет файл на диске после drop — терминал должен успеть
-    // его прочитать. Файл лежит в /tmp/, очистится при reboot.
-    let path = tmp.into_temp_path().keep().map_err(|e| format!("temp keep: {e}"))?;
+}
 
-    // Флаг успешной установки: терминальная обёртка создаёт его при exit 0
-    // install.sh. UI ждёт этот флаг перед разблокировкой «Перезапустить»
-    // (баг #3 — иначе можно перезапустить СТАРУЮ версию до конца установки).
+/// Скачивает свежий JSON релиза и достаёт URL asset'а с расширением `suffix`
+/// вместе с ожидаемым SHA-256 из файла контрольных сумм релиза. Отсутствие
+/// asset'а или контрольных сумм — ошибка (обновление без сверки не ставим).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+async fn release_asset_with_checksum(suffix: &str, missing_msg: &str) -> Result<(String, String), String> {
+    let release = updater::fetch_release_json()
+        .await
+        .map_err(|e| format!("Не удалось получить релиз: {e}"))?;
+    let url = updater::asset_url_by_suffix(&release, suffix).ok_or_else(|| missing_msg.to_string())?;
+    let sums_url = updater::asset_url_by_name(&release, SUMS_ASSET_NAME)
+        .ok_or_else(|| format!("В релизе нет {SUMS_ASSET_NAME} — проверка SHA-256 невозможна"))?;
+    let file_name =
+        updater::install::file_name_from_url(&url).ok_or_else(|| format!("Некорректный URL артефакта: {url}"))?;
+    let expected = updater::install::fetch_expected_sha256(&sums_url, &file_name).await?;
+    Ok((url, expected))
+}
+
+/// User-space обновление AppImage без sudo: скачиваем свежий AppImage с
+/// проверкой SHA-256, атомарно подменяем целевой файл (temp в том же каталоге →
+/// rename) и ставим ready-флаг для UI. Вызывается под `with_applying`.
+#[cfg(target_os = "linux")]
+async fn apply_update_linux_appimage(target: std::path::PathBuf) -> Result<(), String> {
+    let (url, expected) = release_asset_with_checksum(".AppImage", "В релизе нет AppImage для обновления").await?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("Некорректный путь установки: {}", target.display()))?;
+    tokio::fs::create_dir_all(parent)
+        .await
+        .map_err(|e| format!("Создание каталога {}: {e}", parent.display()))?;
+
+    // Флаг успешной установки: UI ждёт его перед разблокировкой «Перезапустить».
     // Снимаем stale-флаг прошлой попытки перед стартом.
     let ready_flag = update_ready_flag_path();
-    let _ = tokio::fs::remove_file(&ready_flag).await;
+    if let Err(e) = tokio::fs::remove_file(&ready_flag).await
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!("Не удалось снять stale ready-флаг {}: {}", ready_flag.display(), e);
+    }
 
-    // Преамбула: до запуска install.sh печатаем пошаговую инструкцию. Без неё
-    // окно терминала на этапе «100% / пустой курсор» выглядит как «зависло» —
-    // даже автор приложения не понимал, что делать (см. UPDATER-UX-BUGS.md).
-    // Wrapper держит окно открытым после exit (echo 'Press Enter to close';
-    // read), чтобы пользователь увидел сообщение об ошибке если apt/sudo не
-    // дошёл до конца. При exit 0 создаём ready-флаг — сигнал UI, что установка
-    // реально завершилась и «Перезапустить» можно разблокировать.
-    let bash_cmd = format!(
-        "echo '=== Обновление ArcanaGlyph ==='; \
-         echo 'Сейчас будет скачан и установлен новый пакет.'; \
-         echo '1. Дождитесь окончания скачивания (проценты дойдут до 100%).'; \
-         echo '2. Затем потребуется ВВОД ПАРОЛЯ (sudo) — введите пароль пользователя'; \
-         echo '   и нажмите Enter (символы при вводе не отображаются).'; \
-         echo '3. После установки появится строка «Press Enter to close» — нажмите Enter.'; \
-         echo '4. Вернитесь в приложение и нажмите «Перезапустить».'; \
-         echo '==============================='; echo; \
-         bash {} ; ec=$?; if [ \"$ec\" = 0 ]; then : > '{}'; fi; \
-         echo; echo \"Exit: $ec\"; echo 'Press Enter to close'; read",
-        path.display(),
-        ready_flag.display()
-    );
-    let args = terminal_args(terminal, &bash_cmd);
-
-    std::process::Command::new(terminal)
-        .args(&args)
-        .spawn()
-        .map_err(|e| format!("Запуск {terminal}: {e}"))?;
-
+    let tmp = updater::install::reserve_temp_path(parent, ".AppImage.tmp")?;
+    if let Err(e) = updater::install::download_to_file_verified(&url, &tmp, &expected).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(e) = tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(format!("chmod временного AppImage: {e}"));
+    }
+    if let Err(e) = tokio::fs::rename(&tmp, &target).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(format!("Замена {}: {e}", target.display()));
+    }
+    if let Err(e) = tokio::fs::write(&ready_flag, b"").await {
+        return Err(format!(
+            "AppImage установлен в {}, но ready-флаг не записан: {e}",
+            target.display()
+        ));
+    }
+    tracing::info!("Linux: AppImage обновлён атомарно ({})", target.display());
     Ok(())
 }
 
-/// Windows: скачивает .exe-установщик последнего релиза во временный файл и
-/// запускает его (NSIS-визард). Аналог Linux install.sh, но без терминала и
-/// sudo — NSIS currentUser ставит без прав администратора. После успешного
-/// запуска вызывающий код выходит из приложения, чтобы установщик мог заменить
-/// файлы запущенного процесса. Заменяет прежнее поведение «открыть страницу
-/// релиза в браузере» — обычному пользователю проще «нажал → обновилось».
+/// Исход запуска `pkexec apt-get install -y <путь>`.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum PkexecOutcome {
+    /// Пакет установлен (код возврата 0).
+    Installed,
+    /// Пользователь отменил ввод пароля в polkit-диалоге (код 126).
+    Cancelled,
+    /// Нет агента polkit / аутентификация не прошла / процесс убит сигналом /
+    /// любой иной код — показываем ручную инструкцию `sudo apt install`.
+    Fallback,
+}
+
+/// Классифицирует код возврата `pkexec apt-get install`: 0 — установлено,
+/// 126 — пользователь отменил диалог, 127 (нет агента polkit / отказ
+/// аутентификации), `None` (сигнал) и любые прочие коды — fallback.
+#[cfg(target_os = "linux")]
+fn pkexec_install_outcome(exit_code: Option<i32>) -> PkexecOutcome {
+    match exit_code {
+        Some(0) => PkexecOutcome::Installed,
+        Some(126) => PkexecOutcome::Cancelled,
+        _ => PkexecOutcome::Fallback,
+    }
+}
+
+/// Пытается установить скачанный .deb через `pkexec apt-get install -y <путь>`.
+/// pkexec открывает системный polkit-диалог аутентификации (не терминал) и
+/// ждёт ввода пароля, поэтому запуск блокирующий и уходит в `spawn_blocking`,
+/// чтобы не блокировать async-рантайм. Путь к пакету передаётся отдельным
+/// аргументом (без shell) — пробелы и кавычки в пути безопасны. `Err` —
+/// процесс pkexec вообще не запустился (не найден и т.п.).
+#[cfg(target_os = "linux")]
+async fn install_deb_via_pkexec(deb_path: &std::path::Path) -> Result<PkexecOutcome, String> {
+    let path = deb_path.to_path_buf();
+    let status = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("pkexec")
+            .arg("apt-get")
+            .arg("install")
+            .arg("-y")
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+    })
+    .await
+    .map_err(|e| format!("Ожидание установки через pkexec: {e}"))?
+    .map_err(|e| format!("Запуск pkexec: {e}"))?;
+    Ok(pkexec_install_outcome(status.code()))
+}
+
+/// Fallback, если pkexec недоступен или не смог аутентифицировать: нативный
+/// диалог с сообщением и командой `sudo apt install "<путь>"`. Возвращает
+/// Err (обновление не применено автоматически), файл .deb остаётся в
+/// ~/Downloads; applying-метка снимается в `with_applying`.
+#[cfg(target_os = "linux")]
+fn manual_deb_install_fallback(app: &tauri::AppHandle, dest: &std::path::Path) -> Result<(), String> {
+    let command = format!("sudo apt install \"{}\"", dest.display());
+    let message = format!(
+        "Пакет обновления скачан и проверен (SHA-256):\n{}\n\n\
+         Автоматическая установка через pkexec не удалась.\n\
+         Установите его вручную в терминале:\n\n    {}\n\n\
+         После установки перезапустите ArcanaGlyph.",
+        dest.display(),
+        command
+    );
+    app.dialog()
+        .message(message)
+        .title("ArcanaGlyph")
+        .kind(MessageDialogKind::Info)
+        .show(|_| {});
+    tracing::info!("Linux: .deb оставлен в {}, требуется ручная установка", dest.display());
+    Err(format!(
+        "пакет скачан в {} — установите вручную: {}",
+        dest.display(),
+        command
+    ))
+}
+
+/// Системная (.deb) установка: скачиваем .deb в каталог загрузок, сверяем
+/// SHA-256, затем устанавливаем через `pkexec apt-get install -y <путь>`
+/// (системный polkit-диалог). Успех ставит ready-флаг для UI; отмена
+/// пользователем (код 126) возвращает Err «Установка отменена»; недоступный
+/// pkexec / нет агента / иной код — fallback на ручную инструкцию.
+/// Вызывается под `with_applying`.
+#[cfg(target_os = "linux")]
+async fn apply_update_linux_deb(app: &tauri::AppHandle) -> Result<(), String> {
+    let (url, expected) = release_asset_with_checksum(".deb", "В релизе нет .deb для обновления").await?;
+    let file_name =
+        updater::install::file_name_from_url(&url).ok_or_else(|| format!("Некорректный URL .deb: {url}"))?;
+    let dir = updater::install::downloads_dir()?;
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| format!("Создание каталога {}: {e}", dir.display()))?;
+    let dest = dir.join(&file_name);
+    let tmp = updater::install::reserve_temp_path(&dir, ".deb.tmp")?;
+    if let Err(e) = updater::install::download_to_file_verified(&url, &tmp, &expected).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+    if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(format!("Сохранение {}: {e}", dest.display()));
+    }
+
+    // Флаг успешной установки: UI ждёт его перед разблокировкой «Перезапустить».
+    // Снимаем stale-флаг прошлой попытки перед стартом (как в AppImage-ветке).
+    let ready_flag = update_ready_flag_path();
+    if let Err(e) = tokio::fs::remove_file(&ready_flag).await
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!("Не удалось снять stale ready-флаг {}: {}", ready_flag.display(), e);
+    }
+
+    // Абсолютный путь обязателен: pkexec сбрасывает окружение, а apt-get
+    // отвергает относительные пути к .deb.
+    let deb_path = tokio::fs::canonicalize(&dest).await.unwrap_or_else(|_| dest.clone());
+    match install_deb_via_pkexec(&deb_path).await {
+        Ok(PkexecOutcome::Installed) => {
+            if let Err(e) = tokio::fs::write(&ready_flag, b"").await {
+                return Err(format!(
+                    "Пакет {} установлен, но ready-флаг не записан: {e}",
+                    dest.display()
+                ));
+            }
+            tracing::info!("Linux: .deb установлен через pkexec ({})", dest.display());
+            Ok(())
+        }
+        Ok(PkexecOutcome::Cancelled) => {
+            tracing::info!("Linux: установка .deb отменена пользователем (pkexec код 126)");
+            Err("Установка отменена".to_string())
+        }
+        Ok(PkexecOutcome::Fallback) => {
+            tracing::warn!("Linux: pkexec не смог установить .deb — показываем ручную инструкцию");
+            manual_deb_install_fallback(app, &dest)
+        }
+        Err(e) => {
+            tracing::warn!("Linux: pkexec недоступен ({e}) — показываем ручную инструкцию");
+            manual_deb_install_fallback(app, &dest)
+        }
+    }
+}
+
+/// Windows: скачивает .exe-установщик последнего релиза во временный файл,
+/// сверяет SHA-256 с `SHA256SUMS-windows.txt` и только после успешной сверки
+/// запускает его (NSIS-визард, без админ-прав). После успешного запуска
+/// вызывающий код выходит из приложения, чтобы установщик мог заменить файлы
+/// запущенного процесса.
 #[cfg(target_os = "windows")]
 async fn apply_update_windows() -> Result<(), String> {
-    // 1. URL .exe-asset'а свежего релиза (без ETag-кэша — нужен актуальный сейчас).
-    let url = updater::fetch_installable_asset_url()
-        .await
-        .map_err(|e| format!("Не удалось получить релиз: {e}"))?
-        .ok_or_else(|| "В релизе нет готового установщика .exe".to_string())?;
+    // 1. URL .exe-asset'а и ожидаемый SHA-256 из SHA256SUMS-windows.txt.
+    let (url, expected) = release_asset_with_checksum(".exe", "В релизе нет готового установщика .exe").await?;
 
-    // 2. Скачиваем установщик во временный .exe (download-логика вынесена ниже).
-    let path = download_installer_to_temp(&url).await?;
+    // 2. Скачиваем установщик во временный .exe и проверяем SHA-256 ДО запуска.
+    let path = updater::install::reserve_temp_path(&std::env::temp_dir(), ".exe")?;
+    updater::install::download_to_file_verified(&url, &path, &expected).await?;
 
     // 3. Запускаем установщик (независимый процесс — переживёт выход приложения).
     std::process::Command::new(&path)
         .spawn()
         .map_err(|e| format!("Запуск установщика: {e}"))?;
 
-    tracing::info!("Windows: установщик скачан и запущен ({})", path.display());
+    tracing::info!(
+        "Windows: установщик скачан, SHA-256 проверен и запущен ({})",
+        path.display()
+    );
     Ok(())
 }
 
-/// Скачивает установщик по `url` целиком в память и сохраняет во временный
-/// `.exe` в `%TEMP%`. Возвращает путь к файлу. `.keep()` оставляет файл после
-/// drop, чтобы запущенный установщик успел его прочитать (очистится позже самим
-/// `%TEMP%`). Таймаут щедрый — установщик ~7+ МБ.
-#[cfg(target_os = "windows")]
-async fn download_installer_to_temp(url: &str) -> Result<std::path::PathBuf, String> {
-    use std::io::Write;
-
-    let bytes = crate::net::build_http_client(600)
-        .map_err(|e| format!("HTTP client: {e}"))?
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| {
-            let msg = format!("Скачивание установщика: {e}");
-            tracing::warn!("{msg}");
-            msg
-        })?
-        .error_for_status()
-        .map_err(|e| format!("Установщик HTTP: {e}"))?
-        .bytes()
-        .await
-        .map_err(|e| format!("Чтение установщика: {e}"))?;
-
-    let tmp = tempfile::Builder::new()
-        .prefix("arcanaglyph-update-")
-        .suffix(".exe")
-        .tempfile()
-        .map_err(|e| format!("tempfile: {e}"))?;
-    tmp.as_file()
-        .write_all(&bytes)
-        .map_err(|e| format!("Запись установщика: {e}"))?;
-    tmp.into_temp_path().keep().map_err(|e| format!("temp keep: {e}"))
-}
-
-/// Путь к флаг-файлу «установка успешно завершена». Терминальная обёртка
-/// (`apply_update_inner`) создаёт его при exit 0 install.sh; UI ждёт его перед
-/// разблокировкой «Перезапустить». Кроссплатформенно (temp_dir), но реально
-/// пишется только на Linux — на Windows `apply_update` выходит из приложения.
+/// Путь к флаг-файлу «установка успешно завершена». User-space Linux-ветка
+/// (`apply_update_linux_appimage`) создаёт его после атомарной замены AppImage;
+/// UI ждёт его перед разблокировкой «Перезапустить». Кроссплатформенно
+/// (temp_dir), но реально пишется только на Linux — на Windows `apply_update`
+/// выходит из приложения.
 fn update_ready_flag_path() -> std::path::PathBuf {
     std::env::temp_dir().join("arcanaglyph-update-ready")
 }
 
 /// Tauri-команда: завершилась ли установка обновления успехом. UI в
 /// applying-режиме держит «Перезапустить» disabled, пока здесь не вернётся
-/// `true` (флаг от терминальной обёртки) — чтобы не перезапустить старую
-/// версию до конца установки (баг #3 из UPDATER-UX-BUGS).
+/// `true` (флаг от установки) — чтобы не перезапустить старую версию до
+/// конца установки (баг #3 из UPDATER-UX-BUGS).
 #[tauri::command]
 pub fn update_install_ready() -> bool {
     update_ready_flag_path().exists()
@@ -376,4 +455,32 @@ pub fn restart_app(app: tauri::AppHandle) -> Result<(), String> {
     }
     app.exit(0);
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pkexec_outcome_zero_is_installed() {
+        assert_eq!(pkexec_install_outcome(Some(0)), PkexecOutcome::Installed);
+    }
+
+    #[test]
+    fn pkexec_outcome_126_is_cancelled() {
+        assert_eq!(pkexec_install_outcome(Some(126)), PkexecOutcome::Cancelled);
+    }
+
+    #[test]
+    fn pkexec_outcome_127_and_none_fall_back() {
+        assert_eq!(pkexec_install_outcome(Some(127)), PkexecOutcome::Fallback);
+        assert_eq!(pkexec_install_outcome(None), PkexecOutcome::Fallback);
+    }
+
+    #[test]
+    fn pkexec_outcome_other_codes_fall_back() {
+        assert_eq!(pkexec_install_outcome(Some(1)), PkexecOutcome::Fallback);
+        assert_eq!(pkexec_install_outcome(Some(100)), PkexecOutcome::Fallback);
+        assert_eq!(pkexec_install_outcome(Some(-1)), PkexecOutcome::Fallback);
+    }
 }

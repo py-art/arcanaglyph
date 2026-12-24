@@ -62,13 +62,20 @@ pub(crate) fn parse_setxkbmap_query(stdout: &str) -> (String, String) {
     (layout, variant)
 }
 
+/// Аргумент `setxkbmap` для раскладки.
+#[cfg(target_os = "linux")]
+const SETXKBMAP_LAYOUT_ARG: &str = "-layout";
+/// Аргумент `setxkbmap` для варианта раскладки.
+#[cfg(target_os = "linux")]
+const SETXKBMAP_VARIANT_ARG: &str = "-variant";
+
 /// Собирает argv для повторного `setxkbmap` (триггерит XKB-reload).
 /// `variant` добавляется только если непустой. Чистая функция.
 #[cfg(target_os = "linux")]
 pub(crate) fn build_setxkbmap_args(layout: &str, variant: &str) -> Vec<String> {
-    let mut args = vec!["-layout".to_string(), layout.to_string()];
+    let mut args = vec![SETXKBMAP_LAYOUT_ARG.to_string(), layout.to_string()];
     if !variant.is_empty() {
-        args.push("-variant".to_string());
+        args.push(SETXKBMAP_VARIANT_ARG.to_string());
         args.push(variant.to_string());
     }
     args
@@ -87,12 +94,15 @@ pub(crate) fn kick_xkb_on_x11() {
         let (layout, variant) = parse_setxkbmap_query(&String::from_utf8_lossy(&query.stdout));
         if !layout.is_empty() {
             let args = build_setxkbmap_args(&layout, &variant);
-            let _ = std::process::Command::new("setxkbmap").args(&args).output();
-            tracing::info!(
-                "XKB пнут (layout={}, variant={}) — mutter пере-grab'ит cyr keysym'ы",
-                layout,
-                variant
-            );
+            match std::process::Command::new("setxkbmap").args(&args).output() {
+                Ok(out) if out.status.success() => tracing::info!(
+                    "XKB пнут (layout={}, variant={}) — mutter пере-grab'ит cyr keysym'ы",
+                    layout,
+                    variant
+                ),
+                Ok(out) => tracing::warn!("setxkbmap завершился с кодом {:?} — XKB не пнут", out.status.code()),
+                Err(e) => tracing::warn!("Не удалось запустить setxkbmap: {}", e),
+            }
         }
     }
 }
@@ -179,16 +189,33 @@ const CUSTOM_KEYBINDINGS_KEY: &str = "custom-keybindings";
 /// Пустой GVariant-массив, который `gsettings get` печатает для пустого списка путей.
 #[cfg(target_os = "linux")]
 const EMPTY_GVARIANT_ARRAY: &str = "@as []";
+/// Подкоманда `gsettings get`.
+#[cfg(target_os = "linux")]
+const GS_GET: &str = "get";
+/// Ключ пользовательского keybinding'а: отображаемое имя.
+#[cfg(target_os = "linux")]
+const KEYBINDING_KEY_NAME: &str = "name";
+/// Ключ пользовательского keybinding'а: команда запуска.
+#[cfg(target_os = "linux")]
+const KEYBINDING_KEY_COMMAND: &str = "command";
+/// Ключ пользовательского keybinding'а: комбинация клавиш.
+#[cfg(target_os = "linux")]
+const KEYBINDING_KEY_BINDING: &str = "binding";
+/// Заглушка имени настройки, если gsettings не вернул второе слово.
+#[cfg(target_os = "linux")]
+const UNKNOWN_SETTING_NAME: &str = "???";
 
-/// `gsettings set <schema>:<path> <key> <val>`. Ошибка только при сбое запуска
+/// `gsettings set <schema>:<path> <key> <val>`. `val` передаётся сырым —
+/// GVariant-кавычки добавляет здесь. Ошибка только при сбое запуска
 /// процесса (не при non-zero exit) — как и было в исходном inline-замыкании.
 #[cfg(target_os = "linux")]
 fn gs_set(path: &str, key: &str, val: &str) -> Result<(), String> {
     let schema_path = format!("{}:{}", KEYBINDING_SCHEMA, path);
+    let quoted = format!("'{}'", val);
     std::process::Command::new(GSETTINGS)
-        .args(["set", &schema_path, key, val])
+        .args(["set", &schema_path, key, &quoted])
         .output()
-        .map_err(|e| format!("gsettings set {} {}: {}", key, val, e))?;
+        .map_err(|e| format!("gsettings set {} '{}': {}", key, val, e))?;
     Ok(())
 }
 
@@ -203,10 +230,20 @@ pub(crate) fn gsettings_get_keybinding(slot: &str, key: &str) -> Option<String> 
         KEYBINDING_SCHEMA, slot
     );
     std::process::Command::new(GSETTINGS)
-        .args(["get", &schema_path, key])
+        .args([GS_GET, &schema_path, key])
         .output()
         .ok()
         .map(|out| String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Слоты GNOME custom-keybinding одного хоткея: сам хоткей и пути латинского и
+/// кириллического дублей. Тройка всегда передаётся вместе (регистрация слотов и
+/// обновление списка путей) — параметр-объект вместо трёх однотипных `&str`.
+#[cfg(target_os = "linux")]
+struct HotkeySlots<'a> {
+    hotkey: &'a str,
+    latin_path: &'a str,
+    cyr_path: &'a str,
 }
 
 /// Регистрирует пару слотов (латинский + кириллический дубль) одного хоткея.
@@ -214,26 +251,24 @@ pub(crate) fn gsettings_get_keybinding(slot: &str, key: &str) -> Option<String> 
 /// есть кириллический дубль. Вынесено из `register_gnome_hotkeys_linux` —
 /// убирает дублирование trigger/pause-блоков.
 #[cfg(target_os = "linux")]
-fn register_hotkey_pair(
-    hotkey: &str,
-    latin_path: &str,
-    cyr_path: &str,
-    name: &str,
-    name_ru: &str,
-    command: &str,
-) -> Result<(), String> {
+fn register_hotkey_pair(slots: HotkeySlots<'_>, name: &str, name_ru: &str, command: &str) -> Result<(), String> {
+    let HotkeySlots {
+        hotkey,
+        latin_path,
+        cyr_path,
+    } = slots;
     if hotkey.is_empty() {
         return Ok(());
     }
     let binding = tauri_hotkey_to_gsettings(hotkey);
-    gs_set(latin_path, "name", &format!("'{}'", name))?;
-    gs_set(latin_path, "command", &format!("'{}'", command))?;
-    gs_set(latin_path, "binding", &format!("'{}'", binding))?;
+    gs_set(latin_path, KEYBINDING_KEY_NAME, name)?;
+    gs_set(latin_path, KEYBINDING_KEY_COMMAND, command)?;
+    gs_set(latin_path, KEYBINDING_KEY_BINDING, &binding)?;
 
     if let Some(cyr_binding) = cyrillic_binding(&binding) {
-        gs_set(cyr_path, "name", &format!("'{}'", name_ru))?;
-        gs_set(cyr_path, "command", &format!("'{}'", command))?;
-        gs_set(cyr_path, "binding", &format!("'{}'", cyr_binding))?;
+        gs_set(cyr_path, KEYBINDING_KEY_NAME, name_ru)?;
+        gs_set(cyr_path, KEYBINDING_KEY_COMMAND, command)?;
+        gs_set(cyr_path, KEYBINDING_KEY_BINDING, &cyr_binding)?;
     }
     Ok(())
 }
@@ -241,7 +276,12 @@ fn register_hotkey_pair(
 /// Добавляет в `paths` слоты (латинский + кириллический, если применим) для
 /// хоткея, если их там ещё нет. Пустой `hotkey` → no-op.
 #[cfg(target_os = "linux")]
-fn append_keybinding_paths(paths: &mut Vec<String>, hotkey: &str, latin_path: &str, cyr_path: &str) {
+fn append_keybinding_paths(paths: &mut Vec<String>, slots: HotkeySlots<'_>) {
+    let HotkeySlots {
+        hotkey,
+        latin_path,
+        cyr_path,
+    } = slots;
     if hotkey.is_empty() {
         return;
     }
@@ -303,9 +343,12 @@ fn unquote_gsettings_value(raw: &str) -> String {
 /// → имя настройки (второе слово, `???` если нет). Тестируема.
 #[cfg(target_os = "linux")]
 fn builtin_conflict_name(text: &str, binding: &str) -> Option<String> {
-    text.lines()
-        .find(|line| line.contains(binding))
-        .map(|line| line.split_whitespace().nth(1).unwrap_or("???").to_string())
+    text.lines().find(|line| line.contains(binding)).map(|line| {
+        line.split_whitespace()
+            .nth(1)
+            .unwrap_or(UNKNOWN_SETTING_NAME)
+            .to_string()
+    })
 }
 
 /// Сканирует встроенные схемы на занятость `binding`. Сбой запуска gsettings
@@ -332,7 +375,7 @@ fn scan_builtin_keybinding_schemas(binding: &str) -> Option<String> {
 #[cfg(target_os = "linux")]
 fn scan_custom_keybinding_conflict(binding: &str) -> Result<Option<String>, String> {
     let output = std::process::Command::new(GSETTINGS)
-        .args(["get", MEDIA_KEYS_SCHEMA, CUSTOM_KEYBINDINGS_KEY])
+        .args([GS_GET, MEDIA_KEYS_SCHEMA, CUSTOM_KEYBINDINGS_KEY])
         .output()
         .map_err(|e| e.to_string())?;
     let paths_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -357,7 +400,7 @@ fn scan_custom_keybinding_conflict(binding: &str) -> Result<Option<String>, Stri
 fn custom_path_conflict_name(path: &str, binding: &str) -> Option<String> {
     let schema_path = format!("{}:{}", KEYBINDING_SCHEMA, path);
     let out = std::process::Command::new(GSETTINGS)
-        .args(["get", &schema_path, "binding"])
+        .args([GS_GET, &schema_path, KEYBINDING_KEY_BINDING])
         .output()
         .ok()?;
     let existing = unquote_gsettings_value(&String::from_utf8_lossy(&out.stdout));
@@ -365,10 +408,10 @@ fn custom_path_conflict_name(path: &str, binding: &str) -> Option<String> {
         return None;
     }
     let name = std::process::Command::new(GSETTINGS)
-        .args(["get", &schema_path, "name"])
+        .args([GS_GET, &schema_path, KEYBINDING_KEY_NAME])
         .output()
         .map(|o| unquote_gsettings_value(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_else(|_| "???".to_string());
+        .unwrap_or_else(|_| UNKNOWN_SETTING_NAME.to_string());
     Some(name)
 }
 
@@ -389,7 +432,7 @@ pub fn register_gnome_hotkeys(hotkey_trigger: String, hotkey_pause: String) -> R
 fn register_gnome_hotkeys_linux(hotkey_trigger: String, hotkey_pause: String) -> Result<(), String> {
     // Получаем текущий список custom keybindings
     let output = std::process::Command::new(GSETTINGS)
-        .args(["get", MEDIA_KEYS_SCHEMA, CUSTOM_KEYBINDINGS_KEY])
+        .args([GS_GET, MEDIA_KEYS_SCHEMA, CUSTOM_KEYBINDINGS_KEY])
         .output()
         .map_err(|e| format!("Не удалось вызвать gsettings: {}", e))?;
     let current = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -415,17 +458,21 @@ fn register_gnome_hotkeys_linux(hotkey_trigger: String, hotkey_pause: String) ->
 
     // Регистрируем слоты (латиница + кириллический дубль для русской раскладки).
     register_hotkey_pair(
-        &hotkey_trigger,
-        ag_trigger_path,
-        ag_trigger_cyr_path,
+        HotkeySlots {
+            hotkey: &hotkey_trigger,
+            latin_path: ag_trigger_path,
+            cyr_path: ag_trigger_cyr_path,
+        },
         "ArcanaGlyph Trigger",
         "ArcanaGlyph Trigger (RU)",
         &trigger_cmd,
     )?;
     register_hotkey_pair(
-        &hotkey_pause,
-        ag_pause_path,
-        ag_pause_cyr_path,
+        HotkeySlots {
+            hotkey: &hotkey_pause,
+            latin_path: ag_pause_path,
+            cyr_path: ag_pause_cyr_path,
+        },
         "ArcanaGlyph Pause",
         "ArcanaGlyph Pause (RU)",
         &pause_cmd,
@@ -433,8 +480,22 @@ fn register_gnome_hotkeys_linux(hotkey_trigger: String, hotkey_pause: String) ->
 
     // Обновляем список custom-keybindings — добавляем наши пути если их нет.
     let mut paths = parse_gsettings_paths(&current);
-    append_keybinding_paths(&mut paths, &hotkey_trigger, ag_trigger_path, ag_trigger_cyr_path);
-    append_keybinding_paths(&mut paths, &hotkey_pause, ag_pause_path, ag_pause_cyr_path);
+    append_keybinding_paths(
+        &mut paths,
+        HotkeySlots {
+            hotkey: &hotkey_trigger,
+            latin_path: ag_trigger_path,
+            cyr_path: ag_trigger_cyr_path,
+        },
+    );
+    append_keybinding_paths(
+        &mut paths,
+        HotkeySlots {
+            hotkey: &hotkey_pause,
+            latin_path: ag_pause_path,
+            cyr_path: ag_pause_cyr_path,
+        },
+    );
 
     let paths_str = format!(
         "[{}]",

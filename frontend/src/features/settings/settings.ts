@@ -33,6 +33,27 @@ import { settingsState } from './state';
 // Движки с отдельными preload-тумблерами (порядок = порядок строк в UI).
 const PRELOAD_ENGINES = ['vosk', 'whisper', 'gigaam', 'gigaam-rnnt', 'qwen3asr'] as const;
 
+// DOM-события, на которые подписываются обработчики страницы.
+const EVENT_CLICK = 'click';
+const EVENT_INPUT = 'input';
+
+// CSS-классы состояний.
+const CLASS_VISIBLE = 'visible';
+const CLASS_ACTIVE = 'active';
+
+// Тип toast-уведомления и длительности показа (мс).
+const TOAST_SUCCESS = 'success';
+const TOAST_MS_SHORT = 1500;
+const TOAST_MS_DEFAULT = 3000;
+const TOAST_MS_LONG = 4000;
+const TOAST_MS_ERROR = 5000;
+const TOAST_MS_WARNING = 7000;
+
+// Id элементов, к которым обращаются из нескольких обработчиков.
+const EL_MODELS_BASE_DIR = 's-models-base-dir';
+const EL_TRANSCRIBER = 's-transcriber';
+const EL_WIDGET_EXT = 's-widget-ext';
+
 // Маппинг полей конфига → DOM элементов для подсветки
 const fieldMap: Record<string, { el: string; type: 'group' | 'row' }> = {
   transcriber:       { el: 's-transcriber',  type: 'group' },
@@ -111,20 +132,20 @@ function highlightChanges(ui: SaveUi): void {
 
   ui.saveBtn.disabled = !anyChanged;
   ui.cancelBtn.disabled = !anyChanged;
-  ui.saveNotice.classList.remove('visible');
+  ui.saveNotice.classList.remove(CLASS_VISIBLE);
 }
 
 // Input/select change-detection + вспомогательные кнопки (mic-refresh, number-input
 // стрелки, выбор базовой директории моделей).
 function initInputHandlers(checkChanges: () => void): void {
   // === Input/select handlers (change-detection) ===
-  ['s-models-base-dir', 's-max-record', 's-vad-silence', 's-mic-gain']
-    .forEach(id => document.getElementById(id)?.addEventListener('input', checkChanges));
+  [EL_MODELS_BASE_DIR, 's-max-record', 's-vad-silence', 's-mic-gain']
+    .forEach(id => document.getElementById(id)?.addEventListener(EVENT_INPUT, checkChanges));
 
   // Кнопка ↻ Обновить — пере-запрашивает активный микрофон у backend и
   // подставляет соответствующий override в ползунок. Полезно когда пользователь
   // переключает мик в системе (Bluetooth headset, USB, встроенный) без перезапуска UI.
-  document.getElementById('s-mic-refresh')?.addEventListener('click', async () => {
+  document.getElementById('s-mic-refresh')?.addEventListener(EVENT_CLICK, async () => {
     await refreshMicDevice(settingsState.getOriginal());
     checkChanges();  // ползунок мог поменять значение → обновить dirty-state
   });
@@ -132,18 +153,18 @@ function initInputHandlers(checkChanges: () => void): void {
   document.querySelectorAll<HTMLElement>('.number-input-wrap').forEach(wrap => {
     const input = wrap.querySelector<HTMLInputElement>('input[type="number"]');
     if (!input) return;
-    wrap.querySelector('.arrow-up')?.addEventListener('click', () => {
+    wrap.querySelector('.arrow-up')?.addEventListener(EVENT_CLICK, () => {
       input.stepUp();
-      input.dispatchEvent(new Event('input'));
+      input.dispatchEvent(new Event(EVENT_INPUT));
     });
-    wrap.querySelector('.arrow-down')?.addEventListener('click', () => {
+    wrap.querySelector('.arrow-down')?.addEventListener(EVENT_CLICK, () => {
       input.stepDown();
-      input.dispatchEvent(new Event('input'));
+      input.dispatchEvent(new Event(EVENT_INPUT));
     });
   });
   // Кнопка выбора базовой директории моделей
-  document.getElementById('pick-base-dir')?.addEventListener('click', async () => {
-    const baseInput = document.getElementById('s-models-base-dir') as HTMLInputElement;
+  document.getElementById('pick-base-dir')?.addEventListener(EVENT_CLICK, async () => {
+    const baseInput = document.getElementById(EL_MODELS_BASE_DIR) as HTMLInputElement;
     const currentPath = baseInput.value || '';
     const selected = await (window as any).__TAURI__.dialog.open({
       directory: true,
@@ -155,22 +176,22 @@ function initInputHandlers(checkChanges: () => void): void {
       checkChanges();
     }
   });
-  ['s-transcriber', 's-sample-rate', 's-retention']
+  [EL_TRANSCRIBER, 's-sample-rate', 's-retention']
     .forEach(id => document.getElementById(id)?.addEventListener('change', checkChanges));
 }
 
 // Смена модели по умолчанию: обновить блокировки предзагрузки + предупредить если
 // выбрана тяжёлая модель и у CPU нет AVX2 (Whisper Large без AVX2 крайне медленный).
 function initTranscriberChange(): void {
-  document.getElementById('s-transcriber')?.addEventListener('change', () => {
-    const v = (document.getElementById('s-transcriber') as HTMLElement).dataset.value || '';
+  document.getElementById(EL_TRANSCRIBER)?.addEventListener('change', () => {
+    const v = (document.getElementById(EL_TRANSCRIBER) as HTMLElement).dataset.value || '';
     updatePreloadLocks(v);
     const cpu = settingsState.getCpuFeatures();
     const heavyOnNoAvx2 =
       (v === 'whisper-large' || v === 'qwen3asr') &&
       cpu && cpu.avx2 === false;
     if (heavyOnNoAvx2) {
-      showToast(i18n.t('settings.slow_model_warning'), 'warning', 7000);
+      showToast(i18n.t('settings.slow_model_warning'), 'warning', TOAST_MS_WARNING);
     }
   });
 }
@@ -182,9 +203,9 @@ function initLanguageSelect(): void {
       i18n.setLanguage(lang as any);
       try {
         await invoke('set_language', { lang });
-        showToast(i18n.t('toast.saved'), 'success', 1500);
+        showToast(i18n.t('toast.saved'), TOAST_SUCCESS, TOAST_MS_SHORT);
       } catch (e) {
-        showToast(`${i18n.t('toast.save_error')}: ${e}`, 'error', 3000);
+        showToast(`${i18n.t('toast.save_error')}: ${e}`, 'error', TOAST_MS_DEFAULT);
       }
     },
   });
@@ -192,15 +213,17 @@ function initLanguageSelect(): void {
 
 // Проверяем Wayland и показываем предупреждение + хинт под widget-position picker'ом.
 function initWaylandHints(): void {
-  void invoke<boolean>('is_wayland').then(wayland => {
-    if (wayland) {
-      const w = document.getElementById('wayland-warning');
-      if (w) w.style.display = 'block';
-      // Хинт под picker'ом — mutter может проигнорировать выбор позиции
-      const hint = document.getElementById('s-widget-position-hint');
-      if (hint) hint.hidden = false;
-    }
-  });
+  void invoke<boolean>('is_wayland')
+    .then(wayland => {
+      if (wayland) {
+        const w = document.getElementById('wayland-warning');
+        if (w) w.style.display = 'block';
+        // Хинт под picker'ом — mutter может проигнорировать выбор позиции
+        const hint = document.getElementById('s-widget-position-hint');
+        if (hint) hint.hidden = false;
+      }
+    })
+    .catch(err => console.error('is_wayland failed:', err));
 }
 
 // GNOME-Wayland: показываем toggle GNOME-расширения для точного позиционирования.
@@ -215,7 +238,7 @@ function initWidgetExtRow(): void {
       if (!(wayland && gnome && status.available)) return;
       const row = document.getElementById('s-widget-ext-row');
       const hint = document.getElementById('s-widget-ext-hint');
-      const ext = document.getElementById('s-widget-ext');
+      const ext = document.getElementById(EL_WIDGET_EXT);
       if (row) row.hidden = false;
       if (hint) hint.hidden = false;
       // Текущее состояние toggle = enabled в gsettings (status.enabled).
@@ -226,8 +249,8 @@ function initWidgetExtRow(): void {
 
 // Click-handler на toggle расширения: install + enable + предложить logout, либо disable.
 function bindWidgetExtToggle(): void {
-  document.getElementById('s-widget-ext')?.addEventListener('click', async () => {
-    const toggle = document.getElementById('s-widget-ext')!;
+  document.getElementById(EL_WIDGET_EXT)?.addEventListener(EVENT_CLICK, async () => {
+    const toggle = document.getElementById(EL_WIDGET_EXT)!;
     const wantOn = !toggle.classList.contains('on');
     // Оптимистично переключаем визуально; откатим если бэкенд вернёт ошибку.
     toggle.classList.toggle('on', wantOn);
@@ -236,9 +259,9 @@ function bindWidgetExtToggle(): void {
         // backend возвращает true если уже было включено — тогда не предлагаем relogin
         const wasAlreadyEnabled = await invoke<boolean>('install_widget_extension');
         if (wasAlreadyEnabled) {
-          showToast(i18n.t('toast.widget_ext_already_enabled'), 'success', 3000);
+          showToast(i18n.t('toast.widget_ext_already_enabled'), TOAST_SUCCESS, TOAST_MS_DEFAULT);
         } else {
-          showToast(i18n.t('toast.widget_ext_installed'), 'success', 4000);
+          showToast(i18n.t('toast.widget_ext_installed'), TOAST_SUCCESS, TOAST_MS_LONG);
           const wantsLogout = await showConfirm(
             i18n.t('modal.widget_ext_logout_question'),
             i18n.t('modal.logout_now'),
@@ -250,12 +273,12 @@ function bindWidgetExtToggle(): void {
         }
       } else {
         await invoke('disable_widget_extension');
-        showToast(i18n.t('toast.widget_ext_disabled'), 'success', 3000);
+        showToast(i18n.t('toast.widget_ext_disabled'), TOAST_SUCCESS, TOAST_MS_DEFAULT);
       }
     } catch (e) {
       // Откатываем визуально и сообщаем об ошибке
       toggle.classList.toggle('on', !wantOn);
-      showToast(`${i18n.t('toast.error')}: ${e}`, 'error', 5000);
+      showToast(`${i18n.t('toast.error')}: ${e}`, 'error', TOAST_MS_ERROR);
     }
   });
 }
@@ -263,7 +286,7 @@ function bindWidgetExtToggle(): void {
 // Picker позиции виджета: клик по точке выставляет её активной + триггерит changed.
 function initWidgetPositionPicker(checkChanges: () => void): void {
   document.querySelectorAll<HTMLElement>('#s-widget-position .position-picker-dot').forEach(dot => {
-    dot.addEventListener('click', () => {
+    dot.addEventListener(EVENT_CLICK, () => {
       setWidgetPositionPicker(dot.dataset.pos || 'bottom-center');
       checkChanges();
     });
@@ -273,11 +296,11 @@ function initWidgetPositionPicker(checkChanges: () => void): void {
 // Переключение табов настроек.
 function initSettingsTabs(): void {
   document.querySelectorAll<HTMLElement>('.settings-tab').forEach(tab => {
-    tab.addEventListener('click', () => {
-      document.querySelectorAll('.settings-tab').forEach(t => t.classList.remove('active'));
-      document.querySelectorAll('.settings-tab-content').forEach(c => c.classList.remove('active'));
-      tab.classList.add('active');
-      document.getElementById('tab-' + tab.dataset.tab)?.classList.add('active');
+    tab.addEventListener(EVENT_CLICK, () => {
+      document.querySelectorAll('.settings-tab').forEach(t => t.classList.remove(CLASS_ACTIVE));
+      document.querySelectorAll('.settings-tab-content').forEach(c => c.classList.remove(CLASS_ACTIVE));
+      tab.classList.add(CLASS_ACTIVE);
+      document.getElementById('tab-' + tab.dataset.tab)?.classList.add(CLASS_ACTIVE);
       closeAllCustomSelects();
     });
   });
@@ -291,7 +314,7 @@ function initToggleSwitches(checkChanges: () => void): void {
   ].forEach(id => {
     const el = document.getElementById(id);
     if (!el) return;
-    el.addEventListener('click', () => {
+    el.addEventListener(EVENT_CLICK, () => {
       el.classList.toggle('on');
       checkChanges();
     });
@@ -303,11 +326,11 @@ function initToggleSwitches(checkChanges: () => void): void {
 // Без await checkChanges() видел старое значение ползунка и не сбрасывал dirty-state
 // с первого клика — приходилось жать дважды.
 function bindCancelButton(ui: SaveUi, checkChanges: () => void): void {
-  ui.cancelBtn.addEventListener('click', async () => {
+  ui.cancelBtn.addEventListener(EVENT_CLICK, async () => {
     const orig = settingsState.getOriginal();
     if (!orig) return;
-    setCustomSelectValue('s-transcriber', orig.transcriber);
-    (document.getElementById('s-models-base-dir') as HTMLInputElement).value = orig.models_base_dir || '';
+    setCustomSelectValue(EL_TRANSCRIBER, orig.transcriber);
+    (document.getElementById(EL_MODELS_BASE_DIR) as HTMLInputElement).value = orig.models_base_dir || '';
     await renderModelCards();
     setCustomSelectValue('s-sample-rate', String(orig.sample_rate));
     (document.getElementById('s-max-record') as HTMLInputElement).value = String(orig.max_record_secs);
@@ -338,16 +361,21 @@ function bindCancelButton(ui: SaveUi, checkChanges: () => void): void {
 
 // Сохранение конфига + показ notice + обновление model-badge.
 function bindSaveButton(ui: SaveUi, checkChanges: () => void): void {
-  ui.saveBtn.addEventListener('click', async () => {
+  ui.saveBtn.addEventListener(EVENT_CLICK, async () => {
     const cfg = getFormConfig();
     await saveConfig(cfg);
     settingsState.setOriginal(JSON.parse(JSON.stringify(cfg)));
     checkChanges();
-    ui.saveNotice.classList.add('visible');
+    ui.saveNotice.classList.add(CLASS_VISIBLE);
     void updateModelBadge();
   });
 }
 
+/**
+ * Инициализирует settings-страницу: кнопки save/cancel, карточки моделей,
+ * custom-select'ы, обработчики полей и подписку на открытие из трея/меню.
+ * Если обязательных элементов нет — no-op.
+ */
 export function mountSettings(): void {
   const saveBtn = document.getElementById('save-btn') as HTMLButtonElement | null;
   const cancelBtn = document.getElementById('cancel-btn') as HTMLButtonElement | null;
@@ -358,7 +386,7 @@ export function mountSettings(): void {
   const checkChanges = (): void => highlightChanges(ui);
   const resetSaveButtons = (): void => {
     saveBtn.disabled = true;
-    saveNotice.classList.remove('visible');
+    saveNotice.classList.remove(CLASS_VISIBLE);
   };
   const reloadSettings = (): Promise<void> => loadSettings({ resetSaveButtons });
 
@@ -374,7 +402,7 @@ export function mountSettings(): void {
     await reloadSettings();
   });
 
-  document.getElementById('menu-settings')?.addEventListener('click', async () => {
+  document.getElementById('menu-settings')?.addEventListener(EVENT_CLICK, async () => {
     showPage('settings');
     await reloadSettings();
   });

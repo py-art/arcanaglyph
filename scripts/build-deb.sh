@@ -435,6 +435,13 @@ fi
 # только при ошибке. Полный вывод всё равно сохраняется в target/build-deb.log
 # через tee из Makefile (если запуск был через `make dist`).
 log "Перепаковка AppImage…"
+# appimagetool (continuous) валидирует права всего AppDir и отказывается паковать,
+# если каталог/файл недоступен группе или остальным (ERROR: directory has mode 0700).
+# Корень AppDir приходит 0700 от бандлера, а распакованные из него usr/share/doc/* и
+# apprun-hooks — от linuxdeploy/распаковки, поэтому перед упаковкой выравниваем права:
+# a+rX добавляет чтение всем и execute только каталогам и уже исполняемым файлам —
+# для содержимого AppDir безопасно и не ломает бинарники.
+chmod -R a+rX "${APPDIR}"
 rm -f "${APPIMAGE_FILE}"
 APPIMAGETOOL_LOG="$(mktemp)"
 # --runtime-file: переиспользуем runtime, уже скачанный в Phase 0.5. Без этого

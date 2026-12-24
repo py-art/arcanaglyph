@@ -17,7 +17,7 @@ use super::{
 /// fallback `ENDOFTEXT_ID`. Дедуплицирует argmax из prefill и шага декодера.
 /// Чистая функция (тестируется без ONNX).
 fn argmax_token(logits: &[f32]) -> i64 {
-    crate::decode::argmax_index(logits)
+    crate::dsp::argmax_index(logits)
         .map(|idx| idx as i64)
         .unwrap_or(ENDOFTEXT_ID)
 }

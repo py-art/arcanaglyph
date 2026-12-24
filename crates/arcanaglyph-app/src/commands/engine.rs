@@ -77,8 +77,14 @@ pub fn get_loaded_models(engine: tauri::State<'_, EngineState>) -> Result<serde_
 
 /// Tauri-команда: скрыть окно в трей и обновить флаг видимости
 #[tauri::command]
-pub async fn hide_window(window: tauri::Window, visible: tauri::State<'_, Arc<AtomicBool>>) -> Result<(), String> {
+pub async fn hide_window(
+    window: tauri::Window,
+    visible: tauri::State<'_, Arc<AtomicBool>>,
+    focused: tauri::State<'_, crate::setup::WindowFocusFlag>,
+) -> Result<(), String> {
+    // Косметика: если окно не скрылось, флаги всё равно отражают желаемое состояние.
     let _ = window.hide();
     visible.store(false, Ordering::Relaxed);
+    focused.0.store(false, Ordering::Relaxed);
     Ok(())
 }

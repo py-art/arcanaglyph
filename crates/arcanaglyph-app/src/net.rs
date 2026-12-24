@@ -78,7 +78,17 @@ fn system_proxy_url() -> Option<String> {
     let https_port = gsettings_get("org.gnome.system.proxy.https", "port").unwrap_or_default();
     let http_host = gsettings_get("org.gnome.system.proxy.http", "host").unwrap_or_default();
     let http_port = gsettings_get("org.gnome.system.proxy.http", "port").unwrap_or_default();
-    parse_gnome_proxy(&mode, &https_host, &https_port, &http_host, &http_port)
+    parse_gnome_proxy(
+        &mode,
+        ProxyEndpoint {
+            host: &https_host,
+            port: &https_port,
+        },
+        ProxyEndpoint {
+            host: &http_host,
+            port: &http_port,
+        },
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -120,22 +130,23 @@ fn system_proxy_url() -> Option<String> {
 
 // ── Чистые парсеры (тестируемы на любой платформе) ─────────────────────────
 
+/// Один прокси-эндпоинт из gsettings: хост и порт (сырые строки, как их
+/// отдаёт `gsettings get`). Хост и порт всегда разбираются вместе.
+struct ProxyEndpoint<'a> {
+    host: &'a str,
+    port: &'a str,
+}
+
 /// Строит proxy-URL из значений gsettings `org.gnome.system.proxy`. Значения
 /// приходят как из `gsettings get`: строки в одинарных кавычках, число без
 /// кавычек. Прокси даёт только режим `manual`; `none`/`auto` (PAC) → None
 /// (PAC пока не поддерживаем). HTTPS приоритетнее HTTP — наш трафик TLS.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_gnome_proxy(
-    mode: &str,
-    https_host: &str,
-    https_port: &str,
-    http_host: &str,
-    http_port: &str,
-) -> Option<String> {
+fn parse_gnome_proxy(mode: &str, https: ProxyEndpoint<'_>, http: ProxyEndpoint<'_>) -> Option<String> {
     if unquote(mode) != "manual" {
         return None;
     }
-    proxy_url_from(unquote(https_host), https_port).or_else(|| proxy_url_from(unquote(http_host), http_port))
+    proxy_url_from(unquote(https.host), https.port).or_else(|| proxy_url_from(unquote(http.host), http.port))
 }
 
 /// Разбирает значение реестра `ProxyServer`. Формат: либо общий `host:port`,
@@ -228,25 +239,69 @@ mod tests {
 
     #[test]
     fn gnome_manual_prefers_https() {
-        let url = parse_gnome_proxy("'manual'", "'127.0.0.1'", "2080", "'10.0.0.1'", "3128");
+        let url = parse_gnome_proxy(
+            "'manual'",
+            ProxyEndpoint {
+                host: "'127.0.0.1'",
+                port: "2080",
+            },
+            ProxyEndpoint {
+                host: "'10.0.0.1'",
+                port: "3128",
+            },
+        );
         assert_eq!(url.as_deref(), Some("http://127.0.0.1:2080"));
     }
 
     #[test]
     fn gnome_manual_falls_back_to_http() {
-        let url = parse_gnome_proxy("'manual'", "''", "0", "'10.0.0.1'", "3128");
+        let url = parse_gnome_proxy(
+            "'manual'",
+            ProxyEndpoint { host: "''", port: "0" },
+            ProxyEndpoint {
+                host: "'10.0.0.1'",
+                port: "3128",
+            },
+        );
         assert_eq!(url.as_deref(), Some("http://10.0.0.1:3128"));
     }
 
     #[test]
     fn gnome_none_and_auto_are_ignored() {
-        assert_eq!(parse_gnome_proxy("'none'", "'127.0.0.1'", "2080", "", ""), None);
-        assert_eq!(parse_gnome_proxy("'auto'", "'127.0.0.1'", "2080", "", ""), None);
+        assert_eq!(
+            parse_gnome_proxy(
+                "'none'",
+                ProxyEndpoint {
+                    host: "'127.0.0.1'",
+                    port: "2080"
+                },
+                ProxyEndpoint { host: "", port: "" },
+            ),
+            None
+        );
+        assert_eq!(
+            parse_gnome_proxy(
+                "'auto'",
+                ProxyEndpoint {
+                    host: "'127.0.0.1'",
+                    port: "2080"
+                },
+                ProxyEndpoint { host: "", port: "" },
+            ),
+            None
+        );
     }
 
     #[test]
     fn gnome_manual_but_empty_is_none() {
-        assert_eq!(parse_gnome_proxy("'manual'", "''", "0", "''", "0"), None);
+        assert_eq!(
+            parse_gnome_proxy(
+                "'manual'",
+                ProxyEndpoint { host: "''", port: "0" },
+                ProxyEndpoint { host: "''", port: "0" },
+            ),
+            None
+        );
     }
 
     #[test]

@@ -3,6 +3,16 @@
 use crate::config::{CoreConfig, TranscriberType};
 use crate::error::ArcanaError;
 
+// Контракт движков живёт отдельным листом: фабрика ниже зависит от движков,
+// движки зависят только от этого модуля — так нет цикла transcriber ↔ движок.
+pub(crate) mod api;
+pub use api::Transcriber;
+
+// Общая сборка ORT-сессий для ONNX-движков (GigaAM, Qwen3-ASR): оба модуля
+// вправе импортировать `transcriber/**` по архитектурной изоляции.
+#[cfg(any(feature = "gigaam", feature = "gigaam-system-ort", feature = "qwen3asr"))]
+pub(crate) mod ort_session;
+
 // Движки вынесены в отдельные файлы (симметрично gigaam/ и qwen3asr/).
 // Каждый подмодуль гейтится своей feature; re-export сохраняет публичный путь
 // `crate::transcriber::VoskTranscriber` / `WhisperTranscriber`.
@@ -17,7 +27,7 @@ mod whisper;
 pub use whisper::WhisperTranscriber;
 
 /// Единая cfg-gated фабрика транскрайберов: тип из конфига → `Box<dyn Transcriber>`.
-/// Используется и движком (`ArcanaEngine::create_transcriber` оборачивает в `Arc`),
+/// Используется и движком (`ArcanaEngine::build_pooled_transcriber` оборачивает в `Arc`),
 /// и `retranscribe`. Инициализация ORT-логирования для ONNX-движков остаётся на
 /// стороне вызывающего — она зависит от способа линковки ORT (статика vs load-dynamic).
 ///
@@ -49,44 +59,6 @@ pub fn build_transcriber(config: &CoreConfig, t_type: &TranscriberType) -> Resul
         #[allow(unreachable_patterns)]
         other => Err(ArcanaError::EngineNotAvailable(other.as_str().to_string())),
     }
-}
-
-/// Трейт для движков транскрибации (Vosk, Whisper и т.д.)
-pub trait Transcriber: Send + Sync {
-    /// Транскрибирует аудио (i16 сэмплы, mono)
-    fn transcribe(&self, samples: &[i16], sample_rate: u32) -> Result<String, ArcanaError>;
-
-    /// Поддерживает ли потоковую обработку (partial results в реальном времени).
-    /// Дефолт — `false`; только Vosk (streaming-движок) переопределяет на `true`.
-    fn supports_streaming(&self) -> bool {
-        false
-    }
-
-    /// Потоковая обработка сэмплов — вызывается из audio callback (только Vosk)
-    fn accept_waveform(&self, _samples: &[i16]) -> Result<(), ArcanaError> {
-        Ok(())
-    }
-
-    /// Получить промежуточный результат (только Vosk, debug mode)
-    fn partial_result(&self) -> String {
-        String::new()
-    }
-
-    /// Сброс состояния между записями
-    fn reset(&self) {}
-
-    /// Поддерживает ли движок прерывание идущей транскрибации.
-    /// `true` — есть рабочий `cancel()`, UI покажет кнопку «Стоп» во время инференса.
-    /// Сейчас только Whisper (через `whisper_full_params.abort_callback`); Vosk и
-    /// ORT-based (GigaAM/Qwen3-ASR) — `cancel()` no-op.
-    fn supports_cancel(&self) -> bool {
-        false
-    }
-
-    /// Сигнализировать запущенному инференсу остановиться. Send+Sync, вызывается
-    /// из другого потока (UI thread) пока transcribe() работает в worker'е.
-    /// Дефолт — no-op (для движков без API прерывания).
-    fn cancel(&self) {}
 }
 
 /// Слова-паразиты для удаления (сравнение в нижнем регистре, по целым словам)

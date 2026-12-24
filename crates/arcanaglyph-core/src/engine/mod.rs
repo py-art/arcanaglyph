@@ -2,19 +2,18 @@
 
 mod lru;
 mod record_session;
-
-use record_session::{ModelPool, RecordSession, resolve_reloaded_transcriber, run_record_session};
+mod trigger;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc as std_mpsc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio::runtime::Handle;
 use tokio::sync::broadcast;
 use tracing::info;
 
-use crate::audio::{self, AudioCommand};
+use crate::audio::AudioCommand;
 use crate::config::{CoreConfig, TranscriberType};
 use crate::error::ArcanaError;
 use crate::history::HistoryDB;
@@ -26,6 +25,18 @@ use crate::transcriber::Transcriber;
 // `audio ↔ engine`). Реэкспортируем здесь, чтобы `crate::engine::EngineEvent` и
 // `super::EngineEvent` в подмодулях (record_session) продолжали работать.
 pub use crate::event::EngineEvent;
+
+/// Ёмкость broadcast-канала событий движка.
+const EVENT_CHANNEL_CAPACITY: usize = 32;
+
+/// Best-effort отправка события в broadcast-канал движка. `Err` означает только
+/// отсутствие получателей (event loop ещё не подписан или уже завершился) — это
+/// штатная ситуация, а не ошибка, поэтому не пробрасываем и пишем в DEBUG.
+pub(super) fn send_event(tx: &broadcast::Sender<EngineEvent>, event: EngineEvent) {
+    if tx.send(event).is_err() {
+        tracing::debug!("Событие движка отброшено: нет подписчиков");
+    }
+}
 
 /// Основной движок ArcanaGlyph: управляет записью, распознаванием и рассылкой событий
 pub struct ArcanaEngine {
@@ -47,35 +58,26 @@ pub struct ArcanaEngine {
     rt_handle: Handle,
     /// Флаг видимости окна: true — окно видимо, false — свёрнуто в трей
     window_visible: Arc<AtomicBool>,
+    /// Флаг фокуса главного окна: true — окно в фокусе (активное окно ввода)
+    window_focused: Arc<AtomicBool>,
     /// База данных истории транскрибаций
     history_db: Arc<HistoryDB>,
-}
-
-/// Дебаунс double-trigger: `true` → этот вызов нужно проглотить (повтор в пределах
-/// 250мс от предыдущего). На GNOME одна клавиша приходит и через Tauri global-
-/// shortcut, и через GNOME→`arcanaglyph --trigger`→Unix-сокет — два `trigger()` за миллисекунды дают
-/// start+stop («визуал пляшет»). Человек физически не успевает нажать старт+стоп
-/// за это время, так что окно безопасно. Состояние — в process-global `static`.
-fn trigger_debounced(now: Instant) -> bool {
-    static LAST_TRIGGER: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-    let mut last = LAST_TRIGGER.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(prev) = *last
-        && now.duration_since(prev) < Duration::from_millis(250)
-    {
-        return true;
-    }
-    *last = Some(now);
-    false
 }
 
 impl ArcanaEngine {
     /// Создаёт новый экземпляр движка: загружает модель, инициализирует каналы.
     /// Должен вызываться из контекста Tokio runtime (сохраняет Handle для spawn).
-    pub fn new(config: CoreConfig, window_visible: Arc<AtomicBool>) -> Result<Self, ArcanaError> {
-        // ort инициализируется лениво в `create_transcriber` под плечом ONNX-движка —
+    /// `window_visible` и `window_focused` — разделяемые флаги главного окна,
+    /// по которым принимается решение о вставке и запросе фокуса.
+    pub fn new(
+        config: CoreConfig,
+        window_visible: Arc<AtomicBool>,
+        window_focused: Arc<AtomicBool>,
+    ) -> Result<Self, ArcanaError> {
+        // ort инициализируется лениво в `build_pooled_transcriber` под плечом ONNX-движка —
         // чтобы не дёргать AVX-инструкции, если активный движок не GigaAM/Qwen3-ASR.
         // Загружаем основную модель
-        let (model_name, transcriber) = Self::create_transcriber(&config, &config.transcriber)?;
+        let (model_name, transcriber) = Self::build_pooled_transcriber(&config, &config.transcriber)?;
 
         let mut transcribers = HashMap::new();
         transcribers.insert(model_name.clone(), transcriber);
@@ -87,7 +89,7 @@ impl ArcanaEngine {
             .ok_or_else(|| ArcanaError::Database("Не удалось определить путь к кэшу аудио".into()))?;
         let history_db = Arc::new(HistoryDB::new(&db_path, audio_cache)?);
 
-        let (event_tx, _) = broadcast::channel::<EngineEvent>(32);
+        let (event_tx, _) = broadcast::channel::<EngineEvent>(EVENT_CHANNEL_CAPACITY);
 
         let rt_handle = Handle::try_current().map_err(|_| {
             ArcanaError::Internal("ArcanaEngine::new() должен вызываться из контекста Tokio runtime".into())
@@ -112,6 +114,7 @@ impl ArcanaEngine {
             audio_level: Arc::new(AtomicU32::new(0)),
             rt_handle,
             window_visible,
+            window_focused,
             history_db,
         };
 
@@ -137,7 +140,7 @@ impl ArcanaEngine {
     /// Создаёт транскрайбер по типу, возвращает (model_name, Arc<dyn Transcriber>).
     /// Конструирование делегировано единой фабрике `transcriber::build_transcriber`;
     /// здесь добавляется только инициализация ORT-логирования (зависит от линковки).
-    fn create_transcriber(
+    fn build_pooled_transcriber(
         config: &CoreConfig,
         t_type: &TranscriberType,
     ) -> Result<(String, Arc<dyn Transcriber>), ArcanaError> {
@@ -179,9 +182,9 @@ impl ArcanaEngine {
 
         // Эмитим событие "началась загрузка" — UI заменит top-status на «Загрузка модели N…»
         // и заблокирует mic-btn.
-        let _ = self.event_tx.send(EngineEvent::ModelLoading(expected_name.clone()));
+        send_event(&self.event_tx, EngineEvent::ModelLoading(expected_name.clone()));
 
-        let (name, transcriber) = Self::create_transcriber(&config, t_type)?;
+        let (name, transcriber) = Self::build_pooled_transcriber(&config, t_type)?;
         let mut pool = self
             .transcribers
             .write()
@@ -196,7 +199,7 @@ impl ArcanaEngine {
         }
         info!("Модель '{}' предзагружена в пул", name);
         // Возвращаем UI в «готов»-состояние.
-        let _ = self.event_tx.send(EngineEvent::ModelLoaded);
+        send_event(&self.event_tx, EngineEvent::ModelLoaded);
         Ok(name)
     }
 
@@ -305,154 +308,6 @@ impl ArcanaEngine {
         self.config.read().map_or(true, |c| c.show_widget)
     }
 
-    /// Переключатель записи: если не записывает — начать, если записывает — остановить.
-    pub fn trigger(&self) {
-        // Глобальный счётчик вызовов trigger() — для диагностики double-trigger
-        // (см. main.rs UDP listener vs Tauri global-shortcut handler). В логах
-        // call_id=N + was_busy позволяет понять: 2 быстрых вызова подряд start+stop?
-        static TRIGGER_CALL_COUNT: AtomicU32 = AtomicU32::new(0);
-        let call_id = TRIGGER_CALL_COUNT.fetch_add(1, Ordering::Relaxed);
-        info!(trigger_call_id = call_id, "ArcanaEngine::trigger ENTRY (sync)");
-
-        // Дебаунс double-trigger (см. trigger_debounced): глушим повтор в пределах
-        // 250мс, иначе одна клавиша на GNOME даёт start+stop и «визуал пляшет».
-        if trigger_debounced(Instant::now()) {
-            info!(trigger_call_id = call_id, "trigger() debounced (double-trigger guard)");
-            return;
-        }
-
-        let is_busy = Arc::clone(&self.is_busy);
-        let is_paused = Arc::clone(&self.is_paused);
-        let current_cmd_tx = Arc::clone(&self.current_cmd_tx);
-        let event_tx = self.event_tx.clone();
-        let active_name = self.active_model.read().unwrap_or_else(|e| e.into_inner()).clone();
-        // LRU: обновляем last_used для активной модели — каждое нажатие Ctrl+Ё
-        // отодвигает время выгрузки. Без этого активно используемая модель могла
-        // бы попасть под выгрузку, если пользователь делает паузы > TTL между записями.
-        if let Ok(mut last) = self.last_used.write() {
-            last.insert(active_name.clone(), Instant::now());
-        }
-        // Берём активный транскрайбер; если его нет в пуле — fallback на первый
-        // доступный. Пустой пул (модель ещё не загружена) больше НЕ паникует —
-        // эмитим Error и выходим, UI покажет сообщение вместо краша приложения.
-        let transcriber = {
-            let pool = self.transcribers.read().unwrap_or_else(|e| e.into_inner());
-            match pool
-                .get(&active_name)
-                .cloned()
-                .or_else(|| pool.values().next().cloned())
-            {
-                Some(t) => t,
-                None => {
-                    tracing::error!("Пул транскрайберов пуст — модель ещё не загружена");
-                    let _ = event_tx.send(EngineEvent::Error(
-                        "Модель ещё не загружена, подождите завершения загрузки".to_string(),
-                    ));
-                    return;
-                }
-            }
-        };
-        let need_reload = self.config_changed.swap(false, Ordering::Relaxed);
-        let config = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let transcribers_rw = Arc::clone(&self.transcribers);
-        let active_model_rw = Arc::clone(&self.active_model);
-        // Передаём last_used в async-блок — обновим внутри lazy-reload ветки после
-        // pool.insert. Sync-секция выше уже обновила last_used для active_name.
-        let last_used_arc = Arc::clone(&self.last_used);
-        let silence_timeout_secs = config.max_record_secs;
-        let sample_rate = config.sample_rate;
-        let auto_type = config.auto_type;
-        let remove_fillers = config.remove_fillers;
-        let vad_enabled = config.vad_enabled;
-        let vad_silence_secs = config.vad_silence_secs;
-        let debug = config.debug;
-        // Effective gain зависит от **текущего активного** микрофона: если в БД есть
-        // override для этого устройства — берём его, иначе глобальный mic_gain.
-        // Это позволяет одной настройке работать со встроенным миком и наушниками.
-        let device_name = audio::default_input_device_name().unwrap_or_default();
-        let mic_gain = config.effective_gain(&device_name);
-        let audio_level = Arc::clone(&self.audio_level);
-        let handle = self.rt_handle.clone();
-        let window_visible = Arc::clone(&self.window_visible);
-        let history_db = Arc::clone(&self.history_db);
-
-        self.rt_handle.spawn(async move {
-            let mut busy_guard = is_busy.lock().await;
-            let was_busy = *busy_guard;
-            info!(
-                trigger_call_id = call_id,
-                was_busy, "trigger() async entered; deciding start vs stop"
-            );
-
-            // Уже записываем → это запрос на остановку. Шлём Stop и выходим.
-            if *busy_guard {
-                let mut cmd_tx_guard = current_cmd_tx.lock().await;
-                if let Some(tx) = cmd_tx_guard.take() {
-                    info!(trigger_call_id = call_id, "trigger() → STOP recording");
-                    let _ = tx.send(AudioCommand::Stop);
-                } else {
-                    info!(trigger_call_id = call_id, "Игнорирую триггер, идет обработка...");
-                }
-                return;
-            }
-
-            info!("Получен триггер для начала записи.");
-
-            // Если конфиг изменился — разрешаем/пересоздаём транскрайбер (в фоне).
-            let Some(transcriber) = resolve_reloaded_transcriber(
-                need_reload,
-                transcriber,
-                &config,
-                &ModelPool {
-                    transcribers: &transcribers_rw,
-                    active_model: &active_model_rw,
-                    last_used: &last_used_arc,
-                },
-                &event_tx,
-            )
-            .await
-            else {
-                return;
-            };
-
-            // Микрофон больше НЕ проверяем отдельным probe-потоком: запись стартует
-            // сразу (плашка появляется по нажатию, а не после первого слова), а
-            // мёртвый/молчащий микрофон ловится грейс-окном живости внутри
-            // `record_and_transcribe` на том же потоке — без двойного cold-start и
-            // потери начала фразы. Ошибка приходит в UI через `EngineEvent::Error`.
-            *busy_guard = true;
-            *is_paused.lock().await = false;
-            drop(busy_guard);
-
-            let (cmd_tx, cmd_rx) = std_mpsc::channel();
-            *current_cmd_tx.lock().await = Some(cmd_tx);
-
-            let _ = event_tx.send(EngineEvent::RecordingStarted);
-
-            // Вся фоновая запись/финализация — в run_record_session (owned-снимок).
-            let session = RecordSession {
-                transcriber,
-                history_db,
-                event_tx: event_tx.clone(),
-                audio_level,
-                window_visible,
-                is_busy: Arc::clone(&is_busy),
-                is_paused: Arc::clone(&is_paused),
-                cmd_tx_cleanup: Arc::clone(&current_cmd_tx),
-                config,
-                sample_rate,
-                debug,
-                silence_timeout_secs,
-                vad_enabled,
-                vad_silence_secs,
-                mic_gain,
-                auto_type,
-                remove_fillers,
-            };
-            handle.spawn(run_record_session(session, cmd_rx));
-        });
-    }
-
     /// Переключатель паузы: если записывает — приостановить/возобновить.
     pub fn pause(&self) {
         let is_busy = Arc::clone(&self.is_busy);
@@ -468,13 +323,15 @@ impl ArcanaEngine {
 
             let cmd_tx_guard = current_cmd_tx.lock().await;
             if let Some(tx) = cmd_tx_guard.as_ref() {
+                // Err = приёмник уже закрыт (сессия записи завершилась) — команду
+                // паузы тогда некуда слать, это не ошибка.
                 let _ = tx.send(AudioCommand::TogglePause);
                 let mut paused = is_paused.lock().await;
                 *paused = !*paused;
                 if *paused {
-                    let _ = event_tx.send(EngineEvent::RecordingPaused);
+                    send_event(&event_tx, EngineEvent::RecordingPaused);
                 } else {
-                    let _ = event_tx.send(EngineEvent::RecordingResumed);
+                    send_event(&event_tx, EngineEvent::RecordingResumed);
                 }
             }
         });
@@ -525,12 +382,7 @@ mod tests {
         }
     }
 
-    /// Временная БД истории под тест.
-    fn temp_history_db(test_id: &str) -> Arc<HistoryDB> {
-        let dir = std::env::temp_dir().join(format!("arcanaglyph_engine_test_{}_{}", test_id, std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        Arc::new(HistoryDB::new(&dir.join("history.db"), dir.join("audio")).expect("history db"))
-    }
+    use crate::history::test_fixtures::temp_history_db;
 
     /// Собирает `ArcanaEngine` для тестов: инъекция dummy-транскрайберов под
     /// заданными именами + временная БД, без загрузки реальной модели и без
@@ -543,7 +395,7 @@ mod tests {
             transcribers.insert((*name).to_string(), Arc::new(DummyTranscriber));
             last_used.insert((*name).to_string(), Instant::now());
         }
-        let (event_tx, _) = broadcast::channel::<EngineEvent>(32);
+        let (event_tx, _) = broadcast::channel::<EngineEvent>(EVENT_CHANNEL_CAPACITY);
         ArcanaEngine {
             config: std::sync::RwLock::new(config),
             transcribers: Arc::new(std::sync::RwLock::new(transcribers)),
@@ -557,7 +409,8 @@ mod tests {
             audio_level: Arc::new(AtomicU32::new(0)),
             rt_handle: Handle::current(),
             window_visible: Arc::new(AtomicBool::new(false)),
-            history_db: temp_history_db(test_id),
+            window_focused: Arc::new(AtomicBool::new(false)),
+            history_db: Arc::new(temp_history_db(test_id).0),
         }
     }
 
@@ -667,5 +520,30 @@ mod tests {
         // Даём спавн-таске (rt_handle.spawn) шанс отработать до проверки.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(!engine.is_paused().await, "пауза без записи не переводит в paused");
+    }
+
+    /// `trigger` при пустом пуле транскрайберов: запись не стартует, busy остаётся
+    /// `false`, UI получает `Error`. Полная цепочка записи (микрофон → сессия)
+    /// требует живого аудио-окружения → live-verify.
+    #[tokio::test]
+    async fn test_trigger_with_empty_pool_emits_error_and_stays_idle() {
+        let config = CoreConfig::default();
+        let engine = make_engine(config, "missing", &[], "trigger_empty_pool");
+        let mut rx = engine.subscribe();
+
+        engine.trigger();
+
+        // Ждём именно Error из спавн-таски (без sleep-гонки).
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("событие за 2с")
+            .expect("канал событий жив");
+        match event {
+            EngineEvent::Error(msg) => {
+                assert!(msg.contains("Модель ещё не загружена"), "текст ошибки: {msg}")
+            }
+            other => panic!("ожидали EngineEvent::Error, получили {other:?}"),
+        }
+        assert!(!engine.is_recording().await, "запись не должна была начаться");
     }
 }

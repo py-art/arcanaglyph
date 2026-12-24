@@ -14,6 +14,12 @@
 //     </div>
 //   </div>
 
+// Классы состояния dropdown'а и повторяющееся событие клика.
+const CLASS_SELECTED = 'selected';
+const CLASS_OPEN = 'open';
+const EVENT_CLICK = 'click';
+
+/** Публичный API одного custom-select'а: программные set/get значения и корневой элемент. */
 export interface CustomSelectHandle {
   /** Установить значение программно (как было setCustomSelect(id, v)). */
   setValue(value: string): void;
@@ -52,8 +58,8 @@ function applyValueToElement(sel: HTMLElement, value: string): void {
   const trigger = sel.querySelector('.custom-select-trigger');
   if (opt && trigger) {
     trigger.textContent = opt.textContent;
-    sel.querySelectorAll('.custom-select-option').forEach(o => o.classList.remove('selected'));
-    opt.classList.add('selected');
+    sel.querySelectorAll('.custom-select-option').forEach(o => o.classList.remove(CLASS_SELECTED));
+    opt.classList.add(CLASS_SELECTED);
   }
 }
 
@@ -80,7 +86,7 @@ function initOneSelect(sel: CustomSelectInternal): void {
   const initOpt = sel.querySelector<HTMLElement>(`[data-value="${initVal}"]`);
   if (initOpt) {
     trigger.textContent = initOpt.textContent;
-    initOpt.classList.add('selected');
+    initOpt.classList.add(CLASS_SELECTED);
   }
 
   function openDropdown(): void {
@@ -92,7 +98,7 @@ function initOneSelect(sel: CustomSelectInternal): void {
     optionsEl!.style.top = rect.bottom + 'px';
     optionsEl!.style.left = rect.left + 'px';
     optionsEl!.style.width = rect.width + 'px';
-    sel.classList.add('open');
+    sel.classList.add(CLASS_OPEN);
   }
 
   function closeDropdown(): void {
@@ -104,17 +110,17 @@ function initOneSelect(sel: CustomSelectInternal): void {
     if (optionsEl!.parentNode !== sel) {
       sel.appendChild(optionsEl!);
     }
-    sel.classList.remove('open');
+    sel.classList.remove(CLASS_OPEN);
   }
 
-  trigger.addEventListener('click', e => {
+  trigger.addEventListener(EVENT_CLICK, e => {
     e.stopPropagation();
-    if (sel.classList.contains('open')) closeDropdown();
+    if (sel.classList.contains(CLASS_OPEN)) closeDropdown();
     else openDropdown();
   });
 
   options.forEach(opt => {
-    opt.addEventListener('click', e => {
+    opt.addEventListener(EVENT_CLICK, e => {
       e.stopPropagation();
       // Опция помечена disabled (движок не включён в текущую сборку,
       // см. applyEngineAvailability). Игнорируем клик, dropdown остаётся
@@ -122,8 +128,8 @@ function initOneSelect(sel: CustomSelectInternal): void {
       if (opt.classList.contains('option--disabled')) return;
       sel.dataset.value = opt.dataset.value || '';
       trigger.textContent = opt.textContent;
-      options.forEach(o => o.classList.remove('selected'));
-      opt.classList.add('selected');
+      options.forEach(o => o.classList.remove(CLASS_SELECTED));
+      opt.classList.add(CLASS_SELECTED);
       closeDropdown();
       sel.dispatchEvent(new Event('change'));
     });
@@ -162,8 +168,9 @@ export function bindCustomSelect(
 // При повторных импортах этот блок не дублируется (ESM-модули
 // исполняются один раз).
 let _globalClickBound = false;
+/** Вешает глобальный close-on-outside-click один раз; повторные вызовы ничего не делают. */
 export function ensureGlobalCloseOnClick(): void {
   if (_globalClickBound) return;
   _globalClickBound = true;
-  document.addEventListener('click', closeAllCustomSelects);
+  document.addEventListener(EVENT_CLICK, closeAllCustomSelects);
 }

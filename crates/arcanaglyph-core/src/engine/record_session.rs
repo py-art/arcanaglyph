@@ -12,7 +12,7 @@ use std::time::Instant;
 use tokio::sync::broadcast;
 use tracing::info;
 
-use super::{ArcanaEngine, EngineEvent};
+use super::{ArcanaEngine, EngineEvent, send_event};
 use crate::audio::{self, AudioCommand};
 use crate::config::CoreConfig;
 use crate::error::ArcanaError;
@@ -20,18 +20,30 @@ use crate::history::HistoryDB;
 use crate::transcriber::Transcriber;
 
 /// Решение о доставке распознанного текста (чистая логика, тестируемо).
-/// `should_type` — вставлять ли текст в активное окно (только когда наше окно
-/// скрыто в трее). `should_focus` — запросить ли фокус (когда окно видимо).
+/// `should_type` — вставлять ли текст в активное окно (окно скрыто в трее или
+/// открыто, но не в фокусе). `should_focus` — запросить ли фокус, чтобы
+/// показать результат, когда вставка выключена и окно видимо, но не в фокусе.
 struct Delivery {
     should_type: bool,
     should_focus: bool,
 }
 
-/// Чистое решение по доставке: печатать только при скрытом окне, фокус — при видимом.
-fn classify_delivery(auto_type: bool, is_visible: bool) -> Delivery {
+/// Чистое решение по доставке.
+///
+/// Вставка идёт всегда, когда включён `auto_type` и наше главное окно не
+/// является активным окном ввода (`!(is_visible && is_focused)`): скрытое в
+/// трее окно и открытое, но потерявшее фокус, — в обоих случаях текст должен
+/// попасть туда, где стоит курсор. Если окно видимо и в фокусе — только
+/// показываем результат в приложении, не вставляя текст себе же.
+///
+/// `should_focus` — только для показа результата при выключенном `auto_type`:
+/// поднимаем видимое, но неактивное окно. При включённой вставке фокус не
+/// забираем, иначе он уйдёт из целевого приложения и текст вставится не туда.
+fn classify_delivery(auto_type: bool, is_visible: bool, is_focused: bool) -> Delivery {
+    let main_window_active = is_visible && is_focused;
     Delivery {
-        should_type: auto_type && !is_visible,
-        should_focus: is_visible,
+        should_type: auto_type && !main_window_active,
+        should_focus: is_visible && !is_focused && !auto_type,
     }
 }
 
@@ -72,7 +84,7 @@ fn register_reloaded_model(
         last.insert(name.to_string(), Instant::now());
     }
     info!("Модель '{}' загружена и добавлена в пул", name);
-    let _ = event_tx.send(EngineEvent::ModelLoaded);
+    send_event(event_tx, EngineEvent::ModelLoaded);
 }
 
 /// Разрешает транскрайбер под текущий конфиг при `need_reload`. Берёт
@@ -110,11 +122,11 @@ pub(super) async fn resolve_reloaded_transcriber(
     // Lazy-fallback: модели ещё нет в пуле (eager preload в save_config не успел
     // или конфиг был изменён внешне). Эмитим тот же loading-event, что и
     // preload_model — UI отработает одинаково.
-    let _ = event_tx.send(EngineEvent::ModelLoading(target_name.clone()));
+    send_event(event_tx, EngineEvent::ModelLoading(target_name.clone()));
     let cfg = config.clone();
     let transcribers_pool = Arc::clone(pool.transcribers);
     let reload_result =
-        tokio::task::spawn_blocking(move || ArcanaEngine::create_transcriber(&cfg, &cfg.transcriber)).await;
+        tokio::task::spawn_blocking(move || ArcanaEngine::build_pooled_transcriber(&cfg, &cfg.transcriber)).await;
 
     match reload_result {
         Ok(Ok((name, t))) => {
@@ -128,7 +140,7 @@ pub(super) async fn resolve_reloaded_transcriber(
         }
         Ok(Err(e)) => {
             tracing::error!("Не удалось пересоздать транскрайбер: {}", e);
-            let _ = event_tx.send(EngineEvent::Error(format!("Ошибка загрузки модели: {}", e)));
+            send_event(event_tx, EngineEvent::Error(format!("Ошибка загрузки модели: {}", e)));
             None
         }
         Err(e) => {
@@ -146,6 +158,7 @@ pub(super) struct RecordSession {
     pub(super) event_tx: broadcast::Sender<EngineEvent>,
     pub(super) audio_level: Arc<AtomicU32>,
     pub(super) window_visible: Arc<AtomicBool>,
+    pub(super) window_focused: Arc<AtomicBool>,
     pub(super) is_busy: Arc<tokio::sync::Mutex<bool>>,
     pub(super) is_paused: Arc<tokio::sync::Mutex<bool>>,
     pub(super) cmd_tx_cleanup: Arc<tokio::sync::Mutex<Option<std_mpsc::Sender<AudioCommand>>>>,
@@ -170,6 +183,7 @@ async fn finalize_recording(
     config: &CoreConfig,
     history_db: &Arc<HistoryDB>,
     window_visible: &Arc<AtomicBool>,
+    window_focused: &Arc<AtomicBool>,
     auto_type: bool,
     event_tx: &broadcast::Sender<EngineEvent>,
 ) {
@@ -178,10 +192,13 @@ async fn finalize_recording(
 
     if text.is_empty() {
         tracing::warn!("Распознавание вернуло пустой результат. Проверьте микрофон.");
-        let _ = event_tx.send(EngineEvent::Error(
-            "Микрофон не захватил речь. Проверьте, что микрофон подключён и выбран как устройство по умолчанию."
-                .to_string(),
-        ));
+        send_event(
+            event_tx,
+            EngineEvent::Error(
+                "Микрофон не захватил речь. Проверьте, что микрофон подключён и выбран как устройство по умолчанию."
+                    .to_string(),
+            ),
+        );
         return;
     }
 
@@ -207,18 +224,20 @@ async fn finalize_recording(
     }
 
     let is_visible = window_visible.load(Ordering::Relaxed);
-    let delivery = classify_delivery(auto_type, is_visible);
-    // Вставляем текст только когда окно скрыто (в трее)
+    let is_focused = window_focused.load(Ordering::Relaxed);
+    let delivery = classify_delivery(auto_type, is_visible, is_focused);
+    // Вставляем в активное окно, если наше окно скрыто в трее или не в фокусе
     if delivery.should_type {
         eprintln!("[Вставка] в активное окно...");
         if let Err(e) = crate::input::type_text(&text).await {
             tracing::error!("Не удалось вставить текст: {}", e);
         }
     }
-    let _ = event_tx.send(EngineEvent::TranscriptionResult(text));
-    // Если окно видимо — запрашиваем фокус для вывода на передний план
+    send_event(event_tx, EngineEvent::TranscriptionResult(text));
+    // Поднимаем окно только для показа результата, когда вставка выключена;
+    // при включённой вставке фокус целевого приложения не забираем.
     if delivery.should_focus {
-        let _ = event_tx.send(EngineEvent::RequestFocus);
+        send_event(event_tx, EngineEvent::RequestFocus);
     }
 }
 
@@ -232,6 +251,7 @@ pub(super) async fn run_record_session(session: RecordSession, cmd_rx: std_mpsc:
         event_tx,
         audio_level,
         window_visible,
+        window_focused,
         is_busy,
         is_paused,
         cmd_tx_cleanup,
@@ -275,6 +295,7 @@ pub(super) async fn run_record_session(session: RecordSession, cmd_rx: std_mpsc:
                 &config,
                 &history_db,
                 &window_visible,
+                &window_focused,
                 auto_type,
                 &event_tx,
             )
@@ -293,23 +314,25 @@ pub(super) async fn run_record_session(session: RecordSession, cmd_rx: std_mpsc:
             let msg = e.to_string();
             tracing::error!("{}", msg);
             eprintln!("[Ошибка] {}", msg);
-            if !window_visible.load(Ordering::Relaxed) {
-                let _ = crate::input::type_text(&format!("[Ошибка микрофона] {}", msg)).await;
+            if !window_visible.load(Ordering::Relaxed)
+                && let Err(e) = crate::input::type_text(&format!("[Ошибка микрофона] {}", msg)).await
+            {
+                tracing::warn!("Не удалось вставить сообщение об ошибке микрофона: {}", e);
             }
-            let _ = event_tx.send(EngineEvent::Error(msg));
+            send_event(&event_tx, EngineEvent::Error(msg));
         }
         Ok(Err(e)) => {
             tracing::error!("Ошибка транскрибации: {}", e);
-            let _ = event_tx.send(EngineEvent::Error(format!("Ошибка транскрибации: {}", e)));
+            send_event(&event_tx, EngineEvent::Error(format!("Ошибка транскрибации: {}", e)));
         }
         Err(e) => {
             tracing::error!("Задача записи завершилась с ошибкой: {:?}", e);
-            let _ = event_tx.send(EngineEvent::Error(format!("Ошибка записи: {:?}", e)));
+            send_event(&event_tx, EngineEvent::Error(format!("Ошибка записи: {:?}", e)));
         }
     }
 
     info!("Обработка завершена. Система готова к новой записи.");
-    let _ = event_tx.send(EngineEvent::FinishedProcessing);
+    send_event(&event_tx, EngineEvent::FinishedProcessing);
 
     *is_busy.lock().await = false;
     *is_paused.lock().await = false;
@@ -320,16 +343,38 @@ pub(super) async fn run_record_session(session: RecordSession, cmd_rx: std_mpsc:
 mod tests {
     use super::*;
 
+    /// Заглушка Transcriber: без реальной модели, без поддержки отмены.
+    struct DummyTranscriber;
+
+    impl Transcriber for DummyTranscriber {
+        fn transcribe(&self, _samples: &[i16], _sample_rate: u32) -> Result<String, ArcanaError> {
+            Ok(String::new())
+        }
+    }
+
     #[test]
     fn test_classify_delivery() {
-        // Окно скрыто + auto_type → печатаем, без фокуса.
-        let d = classify_delivery(true, false);
+        // Окно скрыто + auto_type → вставляем, без фокуса.
+        let d = classify_delivery(true, false, false);
         assert!(d.should_type && !d.should_focus);
-        // Окно видимо → не печатаем, запрашиваем фокус.
-        let d = classify_delivery(true, true);
-        assert!(!d.should_type && d.should_focus);
+        // Окно видимо, но не в фокусе + auto_type → вставляем в чужое окно,
+        // фокус не забираем.
+        let d = classify_delivery(true, true, false);
+        assert!(d.should_type && !d.should_focus);
+        // Окно видимо и в фокусе + auto_type → только показываем результат.
+        let d = classify_delivery(true, true, true);
+        assert!(!d.should_type && !d.should_focus);
+        // Скрытое окно не может быть активным окном ввода.
+        let d = classify_delivery(true, false, true);
+        assert!(d.should_type && !d.should_focus);
         // auto_type выключен, окно скрыто → ничего.
-        let d = classify_delivery(false, false);
+        let d = classify_delivery(false, false, false);
+        assert!(!d.should_type && !d.should_focus);
+        // auto_type выключен, окно видимо и не в фокусе → поднимаем для показа.
+        let d = classify_delivery(false, true, false);
+        assert!(!d.should_type && d.should_focus);
+        // auto_type выключен, окно уже в фокусе → ничего.
+        let d = classify_delivery(false, true, true);
         assert!(!d.should_type && !d.should_focus);
     }
 
@@ -337,5 +382,34 @@ mod tests {
     fn test_build_history_entry() {
         assert_eq!(build_history_entry("э привет", true), "привет");
         assert_eq!(build_history_entry("э привет", false), "э привет");
+    }
+
+    /// `need_reload == false` — ранний выход: отдаём тот же транскрайбер, не
+    /// трогаем пул/активную модель и не эмитим событий. Ветка реальной
+    /// перезагрузки требует файлов моделей → live-verify.
+    #[tokio::test]
+    async fn test_resolve_reloaded_transcriber_no_reload_returns_current() {
+        let current: Arc<dyn Transcriber> = Arc::new(DummyTranscriber);
+        let transcribers = Arc::new(std::sync::RwLock::new(HashMap::new()));
+        let active_model = Arc::new(std::sync::RwLock::new(String::new()));
+        let last_used = Arc::new(std::sync::RwLock::new(HashMap::new()));
+        let pool = ModelPool {
+            transcribers: &transcribers,
+            active_model: &active_model,
+            last_used: &last_used,
+        };
+        let (event_tx, mut event_rx) = broadcast::channel::<EngineEvent>(8);
+
+        let got = resolve_reloaded_transcriber(false, Arc::clone(&current), &CoreConfig::default(), &pool, &event_tx)
+            .await
+            .expect("need_reload=false → Some(current)");
+
+        assert!(Arc::ptr_eq(&got, &current), "вернулся тот же транскрайбер");
+        assert!(event_rx.try_recv().is_err(), "ранний выход не эмитит событий");
+        assert_eq!(
+            *active_model.read().expect("active_model"),
+            "",
+            "активная модель не тронута"
+        );
     }
 }
