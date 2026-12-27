@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "arcanaglyph-app"
-version = "1.11.0"
+version = "1.11.1"
 dependencies = [
  "arcanaglyph-core",
  "base64 0.23.1",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "arcanaglyph-core"
-version = "1.11.0"
+version = "1.11.1"
 dependencies = [
  "arboard",
  "ashpd",

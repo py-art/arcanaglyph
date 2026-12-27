@@ -11,9 +11,7 @@ describe('mountAboutPage', () => {
     const v = document.createElement('div');
     v.id = 'about-version';
     v.textContent = '—';
-    const btn = document.createElement('button');
-    btn.id = 'check-updates-btn';
-    document.body.append(v, btn);
+    document.body.append(v);
   }
 
   it('подставляет версию из get_app_version', async () => {
@@ -23,18 +21,16 @@ describe('mountAboutPage', () => {
     expect(document.getElementById('about-version')!.textContent).toBe('v1.7.5');
   });
 
-  it('кнопка «проверить обновления» вызывает check_updates_now', async () => {
+  it('не вызывает ручную проверку обновлений при монтировании', async () => {
     buildDom();
+    const calls: string[] = [];
     invokeMock.mockImplementation((cmd: string) => {
+      calls.push(cmd);
       if (cmd === 'get_app_version') return Promise.resolve('1.7.5');
-      if (cmd === 'check_updates_now') return Promise.resolve(null); // up-to-date
       return Promise.resolve(null);
     });
     await mountAboutPage();
-    const btn = document.getElementById('check-updates-btn') as HTMLButtonElement;
-    btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    // обработчик асинхронный — даём микротаскам отработать
-    await Promise.resolve();
-    expect(btn).toBeTruthy();
+    expect(calls).toEqual(['get_app_version']);
+    expect(calls).not.toContain('check_updates_now');
   });
 });

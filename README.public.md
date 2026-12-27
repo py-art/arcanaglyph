@@ -42,7 +42,7 @@ curl -fsSL https://github.com/py-art/arcanaglyph/raw/main/install.sh | bash
 One-liner выше — для Linux x86_64. Зафиксировать конкретную версию:
 
 ```bash
-curl -fsSL https://github.com/py-art/arcanaglyph/raw/main/install.sh | VERSION=1.11.0 bash
+curl -fsSL https://github.com/py-art/arcanaglyph/raw/main/install.sh | VERSION=1.11.1 bash
 ```
 
 ### Windows
