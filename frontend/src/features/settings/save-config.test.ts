@@ -11,7 +11,8 @@ describe('save-config', () => {
   function baseConfig(over: Partial<SettingsConfigSnapshot> = {}): SettingsConfigSnapshot {
     return {
       transcriber: 'gigaam', model_path: '', whisper_model_path: '', gigaam_model_path: '',
-      gigaam_rnnt_model_path: '', qwen3asr_model_path: '', sample_rate: 16000, max_record_secs: 60, hotkey: '', hotkey_pause: '',
+      gigaam_rnnt_model_path: '', gigaam_v4_ctc_model_path: '', gigaam_v4_rnnt_model_path: '',
+      qwen3asr_model_path: '', sample_rate: 16000, max_record_secs: 60, hotkey: '', hotkey_pause: '',
       auto_type: false, debug: false, vad_enabled: false, vad_silence_secs: 3, remove_fillers: false,
       mic_gain: 1.0, mic_gain_per_device: {}, retention_hours: 0, autostart: false, start_minimized: false,
       show_widget: true, widget_position: 'bottom-center', show_tray: true, models_base_dir: '',
@@ -102,7 +103,8 @@ describe('save-config', () => {
       input('s-vad-silence', '4');
       for (const t of ['s-auto-type', 's-debug', 's-vad-enabled', 's-remove-fillers',
         's-autostart', 's-start-minimized', 's-show-widget', 's-show-tray',
-        's-preload-vosk', 's-preload-whisper', 's-preload-gigaam', 's-preload-gigaam-rnnt', 's-preload-qwen3asr']) {
+        's-preload-vosk', 's-preload-whisper', 's-preload-gigaam', 's-preload-gigaam-rnnt',
+        's-preload-gigaam-v4-rnnt', 's-preload-gigaam-v4-ctc', 's-preload-qwen3asr']) {
         toggle(t, false);
       }
     });
@@ -128,6 +130,36 @@ describe('save-config', () => {
       const cfg = getFormConfig();
       expect(cfg.transcriber).toBe('whisper');
       expect(cfg.whisper_model_path).toBe('/models/ggml-tiny.bin');
+    });
+
+    it('сохраняет пути моделей v4 и их preload-тумблеры', () => {
+      function cardInput(type: string, value: string): void {
+        const el = document.createElement('input');
+        el.className = 'model-path-input';
+        el.dataset.type = type;
+        el.value = value;
+        document.body.appendChild(el);
+      }
+      cardInput('gigaam-v4-ctc', '/m/gigaam-v4-e2e-ctc');
+      cardInput('gigaam-v4-rnnt', '/m/gigaam-v4-e2e-rnnt');
+      document.getElementById('s-transcriber')!.dataset.value = 'gigaam-v4-rnnt';
+      document.getElementById('s-preload-gigaam-v4-ctc')!.classList.add('on');
+      const cfg = getFormConfig();
+      expect(cfg.transcriber).toBe('gigaam-v4-rnnt');
+      expect(cfg.gigaam_v4_ctc_model_path).toBe('/m/gigaam-v4-e2e-ctc');
+      expect(cfg.gigaam_v4_rnnt_model_path).toBe('/m/gigaam-v4-e2e-rnnt');
+      // активный движок всегда попадает в preload, выбранный вручную v4 CTC — тоже
+      expect(cfg.preload_models).toEqual(['gigaam-v4-ctc', 'gigaam-v4-rnnt']);
+    });
+
+    it('берёт пути v4 из originalConfig, если карточек моделей нет в DOM', () => {
+      settingsState.setOriginal(baseConfig({
+        gigaam_v4_ctc_model_path: '/orig/v4-ctc',
+        gigaam_v4_rnnt_model_path: '/orig/v4-rnnt',
+      }));
+      const cfg = getFormConfig();
+      expect(cfg.gigaam_v4_ctc_model_path).toBe('/orig/v4-ctc');
+      expect(cfg.gigaam_v4_rnnt_model_path).toBe('/orig/v4-rnnt');
     });
   });
 });

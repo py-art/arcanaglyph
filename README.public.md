@@ -7,7 +7,7 @@
 
 ## Возможности
 
-- 4 STT-движка на выбор (GigaAM v3, Whisper, Vosk, Qwen3-ASR)
+- 4 STT-движка на выбор (GigaAM v4, GigaAM v3, Whisper, Vosk, Qwen3-ASR)
 - Работает на Linux (Wayland + X11) и Windows
 - Настраиваемые горячие клавиши (обе раскладки)
 - Иконка в системном трее с управлением записью
@@ -19,7 +19,8 @@
 
 | Движок | WER (рус.) | Размер | Скорость |
 | --- | --- | --- | --- |
-| **GigaAM v3** (по умолчанию) | **~8.4%** | 225 МБ | ~0.8 сек / 5 сек |
+| **GigaAM v4 RNN-T** (по умолчанию) | **~6.0%** | ~253 МБ | зависит от CPU |
+| GigaAM v3 RNN-T (предыдущая) | ~8.4% | 225 МБ | ~0.8 сек / 5 сек |
 | Qwen3-ASR | ~6% (мульти) | 2.5 ГБ | ~5 сек / 5 сек |
 | Vosk | ~11% | 42 МБ | Real-time |
 | Whisper | ~14% | 1.5 ГБ | 30-70 сек / 10 сек |
@@ -41,7 +42,7 @@ curl -fsSL https://github.com/py-art/arcanaglyph/raw/main/install.sh | bash
 One-liner выше — для Linux x86_64. Зафиксировать конкретную версию:
 
 ```bash
-curl -fsSL https://github.com/py-art/arcanaglyph/raw/main/install.sh | VERSION=1.10.7 bash
+curl -fsSL https://github.com/py-art/arcanaglyph/raw/main/install.sh | VERSION=1.11.0 bash
 ```
 
 ### Windows
@@ -54,7 +55,7 @@ SmartScreen может предупредить о неизвестном изд
 
 ### Первый запуск
 
-При первом запуске автоматически скачается GigaAM v3 (~225 МБ).
+При первом запуске автоматически скачается GigaAM v4 RNN-T (~253 МБ).
 Остальные модели можно скачать из настроек приложения.
 
 ### Установка вручную

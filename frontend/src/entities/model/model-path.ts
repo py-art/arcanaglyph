@@ -12,6 +12,8 @@ export type ModelPathField =
   | 'whisper_model_path'
   | 'gigaam_model_path'
   | 'gigaam_rnnt_model_path'
+  | 'gigaam_v4_ctc_model_path'
+  | 'gigaam_v4_rnnt_model_path'
   | 'qwen3asr_model_path';
 
 const MODEL_PATH_FIELD_BY_TYPE: Record<TranscriberType, ModelPathField> = {
@@ -19,6 +21,8 @@ const MODEL_PATH_FIELD_BY_TYPE: Record<TranscriberType, ModelPathField> = {
   whisper: 'whisper_model_path',
   gigaam: 'gigaam_model_path',
   'gigaam-rnnt': 'gigaam_rnnt_model_path',
+  'gigaam-v4-ctc': 'gigaam_v4_ctc_model_path',
+  'gigaam-v4-rnnt': 'gigaam_v4_rnnt_model_path',
   qwen3asr: 'qwen3asr_model_path',
 };
 

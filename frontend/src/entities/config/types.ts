@@ -5,7 +5,14 @@
 // итерации (генерация TS-типов из rust-стороны через ts-rs или вручную).
 
 /** Идентификатор движка транскрибации: значение поля `transcriber` конфига и `transcriber_type` у модели. */
-export type TranscriberType = 'vosk' | 'whisper' | 'gigaam' | 'gigaam-rnnt' | 'qwen3asr';
+export type TranscriberType =
+  | 'vosk'
+  | 'whisper'
+  | 'gigaam'
+  | 'gigaam-rnnt'
+  | 'gigaam-v4-ctc'
+  | 'gigaam-v4-rnnt'
+  | 'qwen3asr';
 
 /**
  * Пользовательский конфиг приложения (зеркало Rust `CoreConfig`).
@@ -19,6 +26,8 @@ export interface CoreConfig {
   whisper_model_path: string;
   gigaam_model_path: string;
   gigaam_rnnt_model_path: string;
+  gigaam_v4_ctc_model_path: string;
+  gigaam_v4_rnnt_model_path: string;
   qwen3asr_model_path: string;
   sample_rate: number;
   max_record_secs: number;

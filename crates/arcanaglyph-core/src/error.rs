@@ -54,7 +54,7 @@ const CANCELLED_MESSAGE: &str = "Транскрибация отменена";
 ///     загрязнить логи (`tracing::error!` логирует ArcanaError как есть);
 ///   - для одной `ModelLoad`-ветки внутри Rust можно выделить отдельные kind
 ///     для UI (например DiskSpace для «No space left on device»).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiError {
     pub kind: ApiErrorKind,
@@ -64,6 +64,25 @@ pub struct ApiError {
     /// не показывает тост для пользователя сам нажал «Стоп».
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+}
+
+/// Классификация ошибки скачивания модели для `ApiError` и ограниченного
+/// fallback'а моделей. Отделяет транспортную сетевую ошибку (повторяем/подсказка
+/// про интернет/VPN) от постоянной недоступности источника (HTTP 404/410).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelDownloadErrorKind {
+    /// Транспортная сетевая ошибка: соединение, DNS, TLS, таймаут.
+    Network,
+    /// Источник модели постоянно недоступен (HTTP 404/410).
+    PermanentUnavailable,
+    /// Сервер ответил иной HTTP-ошибкой (кроме 404/410).
+    HttpStatus,
+    /// Недостаточно места на диске.
+    DiskSpace,
+    /// Скачанный файл повреждён или не прошёл проверку размера.
+    Corrupted,
+    /// Прочая ошибка скачивания/распаковки.
+    Other,
 }
 
 /// Категория ошибки — стабильный enum для frontend-side маппинга в иконку/CTA.
@@ -181,6 +200,48 @@ impl ApiError {
                 kind: ApiErrorKind::Cancelled,
                 message: CANCELLED_MESSAGE.into(),
                 hint: None,
+            },
+        }
+    }
+
+    /// Строит пользовательскую ошибку загрузки модели по классифицированной
+    /// категории: понятный русский текст и подсказка «что делать». Сырой URL и
+    /// английский текст reqwest сюда НЕ попадают — технические детали пишет
+    /// вызывающий код в лог.
+    pub fn from_model_download(kind: ModelDownloadErrorKind) -> Self {
+        match kind {
+            ModelDownloadErrorKind::Network => Self {
+                kind: ApiErrorKind::Network,
+                message: "Не удалось скачать модель".into(),
+                hint: Some("Проверьте интернет или VPN и повторите загрузку.".into()),
+            },
+            ModelDownloadErrorKind::PermanentUnavailable => Self {
+                kind: ApiErrorKind::ModelLoad,
+                message: "Модель недоступна на сервере".into(),
+                hint: Some("Выберите другую модель в Settings → Models или повторите позже.".into()),
+            },
+            ModelDownloadErrorKind::HttpStatus => Self {
+                kind: ApiErrorKind::ModelLoad,
+                message: "Сервер вернул ошибку при скачивании модели".into(),
+                hint: Some("Повторите загрузку позже.".into()),
+            },
+            ModelDownloadErrorKind::DiskSpace => Self {
+                kind: ApiErrorKind::DiskSpace,
+                message: "Недостаточно места на диске для загрузки модели".into(),
+                hint: Some("Освободите ≥ 2 ГБ на диске и повторите загрузку.".into()),
+            },
+            ModelDownloadErrorKind::Corrupted => Self {
+                kind: ApiErrorKind::ModelLoad,
+                message: "Файл модели повреждён или скачан не полностью".into(),
+                hint: Some(
+                    "Повторите загрузку. Если ошибка повторится, удалите модель в Settings → Models и скачайте заново."
+                        .into(),
+                ),
+            },
+            ModelDownloadErrorKind::Other => Self {
+                kind: ApiErrorKind::ModelLoad,
+                message: "Не удалось загрузить модель".into(),
+                hint: Some("Проверьте логи в терминале.".into()),
             },
         }
     }
@@ -308,6 +369,44 @@ mod tests {
 
         let e = ApiError::from_message("Транскрибация отменена");
         assert_eq!(e.kind, ApiErrorKind::Cancelled);
+    }
+
+    #[test]
+    fn test_from_model_download_classifies_kinds_and_hints() {
+        // Сетевая ошибка → kind network, подсказка про интернет или VPN,
+        // в основном сообщении нет сырого URL/английского текста reqwest.
+        let e = ApiError::from_model_download(ModelDownloadErrorKind::Network);
+        assert_eq!(e.kind, ApiErrorKind::Network);
+        assert_eq!(e.message, "Не удалось скачать модель");
+        assert!(e.hint.as_deref().unwrap().contains("интернет"));
+        assert!(e.hint.as_deref().unwrap().contains("VPN"));
+        assert!(!e.message.contains("http"));
+
+        // Постоянная недоступность (404/410) → ModelLoad с понятной подсказкой.
+        let e = ApiError::from_model_download(ModelDownloadErrorKind::PermanentUnavailable);
+        assert_eq!(e.kind, ApiErrorKind::ModelLoad);
+        assert!(e.message.contains("недоступна"));
+
+        // Ошибка HTTP-статуса сервера и повреждённый файл → ModelLoad.
+        assert_eq!(
+            ApiError::from_model_download(ModelDownloadErrorKind::HttpStatus).kind,
+            ApiErrorKind::ModelLoad
+        );
+        assert_eq!(
+            ApiError::from_model_download(ModelDownloadErrorKind::Corrupted).kind,
+            ApiErrorKind::ModelLoad
+        );
+
+        // Диск → DiskSpace с подсказкой про 2 ГБ.
+        let e = ApiError::from_model_download(ModelDownloadErrorKind::DiskSpace);
+        assert_eq!(e.kind, ApiErrorKind::DiskSpace);
+        assert!(e.hint.as_deref().unwrap().contains("2 ГБ"));
+
+        // Прочее → ModelLoad.
+        assert_eq!(
+            ApiError::from_model_download(ModelDownloadErrorKind::Other).kind,
+            ApiErrorKind::ModelLoad
+        );
     }
 
     #[test]

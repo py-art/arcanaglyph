@@ -73,6 +73,8 @@ const MODEL_TYPES = [
   { type: 'whisper', label: 'Whisper' },
   { type: 'gigaam-rnnt', label: 'GigaAM RNN-T' },
   { type: 'gigaam', label: 'GigaAM CTC' },
+  { type: 'gigaam-v4-rnnt', label: 'GigaAM v4 RNN-T' },
+  { type: 'gigaam-v4-ctc', label: 'GigaAM v4 CTC' },
   { type: 'qwen3asr', label: 'Qwen3-ASR' },
 ];
 

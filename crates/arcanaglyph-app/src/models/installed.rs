@@ -18,6 +18,8 @@ pub(crate) fn config_model_path<'a>(cfg: &'a CoreConfig, transcriber_type: &str)
         "whisper" => &cfg.whisper_model_path,
         "gigaam" => &cfg.gigaam_model_path,
         "gigaam-rnnt" => &cfg.gigaam_rnnt_model_path,
+        "gigaam-v4-ctc" => &cfg.gigaam_v4_ctc_model_path,
+        "gigaam-v4-rnnt" => &cfg.gigaam_v4_rnnt_model_path,
         "qwen3asr" => &cfg.qwen3asr_model_path,
         _ => return None,
     };
@@ -36,6 +38,8 @@ pub(crate) fn config_model_path_mut<'a>(
         "whisper" => Some(&mut cfg.whisper_model_path),
         "gigaam" => Some(&mut cfg.gigaam_model_path),
         "gigaam-rnnt" => Some(&mut cfg.gigaam_rnnt_model_path),
+        "gigaam-v4-ctc" => Some(&mut cfg.gigaam_v4_ctc_model_path),
+        "gigaam-v4-rnnt" => Some(&mut cfg.gigaam_v4_rnnt_model_path),
         "qwen3asr" => Some(&mut cfg.qwen3asr_model_path),
         _ => None,
     }
@@ -50,6 +54,9 @@ fn model_main_file(transcriber_type: &str, path: &std::path::Path) -> Option<std
         "whisper" => Some(path.to_path_buf()),
         "gigaam" => Some(path.join("v3_e2e_ctc.int8.onnx")),
         "gigaam-rnnt" => Some(path.join("v3_e2e_rnnt_encoder.int8.onnx")),
+        "gigaam-v4-ctc" => Some(path.join("v4_ctc.int8.onnx")),
+        // У v4 E2E RNN-T энкодер лежит в `v4_rnnt_encoder.int8.onnx` (без `_e2e`).
+        "gigaam-v4-rnnt" => Some(path.join("v4_rnnt_encoder.int8.onnx")),
         "qwen3asr" => Some(path.join("tokenizer.json")),
         _ => None,
     }
@@ -80,6 +87,13 @@ fn model_extra_files_present(transcriber_type: &str, path: &std::path::Path) -> 
             path.join("v3_e2e_rnnt_decoder.int8.onnx").exists()
                 && path.join("v3_e2e_rnnt_joint.int8.onnx").exists()
                 && path.join("v3_e2e_rnnt_vocab.txt").exists()
+        }
+        // v4 CTC использует E2E-словарь (не raw `v4_ctc_vocab.txt`).
+        "gigaam-v4-ctc" => path.join("v4_ctc_e2e_vocab.txt").exists(),
+        "gigaam-v4-rnnt" => {
+            path.join("v4_rnnt_e2e_decoder.int8.onnx").exists()
+                && path.join("v4_rnnt_e2e_joint.int8.onnx").exists()
+                && path.join("v4_rnnt_e2e_vocab.txt").exists()
         }
         "qwen3asr" => path.join("onnx_models/encoder_conv.onnx").exists(),
         "vosk" => path.join("conf").exists() || path.join("am").exists() || path.join("graph").exists(),
@@ -168,12 +182,43 @@ mod tests {
     }
 
     #[test]
+    fn test_gigaam_v4_requires_main_file_and_extras() {
+        // v4 CTC: главный `v4_ctc.int8.onnx` + E2E-словарь.
+        let dir = temp_dir("gigaam_v4_ctc");
+        write_file(&dir.join("v4_ctc.int8.onnx"), 1024);
+        assert!(!is_model_installed(&dir, "gigaam-v4-ctc", None));
+        write_file(&dir.join("v4_ctc_e2e_vocab.txt"), 16);
+        assert!(is_model_installed(&dir, "gigaam-v4-ctc", None));
+        // raw-словарь без E2E-словаря не должен засчитываться.
+        fs::remove_file(dir.join("v4_ctc_e2e_vocab.txt")).unwrap();
+        write_file(&dir.join("v4_ctc_vocab.txt"), 16);
+        assert!(!is_model_installed(&dir, "gigaam-v4-ctc", None));
+        let _ = fs::remove_dir_all(&dir);
+
+        // v4 RNN-T: энкодер `v4_rnnt_encoder.int8.onnx` + decoder/joint/E2E-словарь.
+        let dir = temp_dir("gigaam_v4_rnnt");
+        write_file(&dir.join("v4_rnnt_encoder.int8.onnx"), 1024);
+        assert!(!is_model_installed(&dir, "gigaam-v4-rnnt", None));
+        write_file(&dir.join("v4_rnnt_e2e_decoder.int8.onnx"), 16);
+        write_file(&dir.join("v4_rnnt_e2e_joint.int8.onnx"), 16);
+        assert!(!is_model_installed(&dir, "gigaam-v4-rnnt", None));
+        write_file(&dir.join("v4_rnnt_e2e_vocab.txt"), 16);
+        assert!(is_model_installed(&dir, "gigaam-v4-rnnt", None));
+        // Нехватка любого extra-файла ломает установленность.
+        fs::remove_file(dir.join("v4_rnnt_e2e_joint.int8.onnx")).unwrap();
+        assert!(!is_model_installed(&dir, "gigaam-v4-rnnt", None));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_config_model_path_maps_each_type_and_unknown() {
         let cfg = CoreConfig {
             model_path: PathBuf::from("/m/vosk"),
             whisper_model_path: PathBuf::from("/m/ggml.bin"),
             gigaam_model_path: PathBuf::from("/m/gigaam"),
             gigaam_rnnt_model_path: PathBuf::from("/m/rnnt"),
+            gigaam_v4_ctc_model_path: PathBuf::from("/m/v4-ctc"),
+            gigaam_v4_rnnt_model_path: PathBuf::from("/m/v4-rnnt"),
             qwen3asr_model_path: PathBuf::from("/m/qwen"),
             ..Default::default()
         };
@@ -191,6 +236,14 @@ mod tests {
             Some(std::path::Path::new("/m/rnnt"))
         );
         assert_eq!(
+            config_model_path(&cfg, "gigaam-v4-ctc"),
+            Some(std::path::Path::new("/m/v4-ctc"))
+        );
+        assert_eq!(
+            config_model_path(&cfg, "gigaam-v4-rnnt"),
+            Some(std::path::Path::new("/m/v4-rnnt"))
+        );
+        assert_eq!(
             config_model_path(&cfg, "qwen3asr"),
             Some(std::path::Path::new("/m/qwen"))
         );
@@ -204,11 +257,15 @@ mod tests {
         *config_model_path_mut(&mut cfg, "whisper").unwrap() = PathBuf::from("/w");
         *config_model_path_mut(&mut cfg, "gigaam").unwrap() = PathBuf::from("/g");
         *config_model_path_mut(&mut cfg, "gigaam-rnnt").unwrap() = PathBuf::from("/r");
+        *config_model_path_mut(&mut cfg, "gigaam-v4-ctc").unwrap() = PathBuf::from("/v4c");
+        *config_model_path_mut(&mut cfg, "gigaam-v4-rnnt").unwrap() = PathBuf::from("/v4r");
         *config_model_path_mut(&mut cfg, "qwen3asr").unwrap() = PathBuf::from("/q");
         assert_eq!(cfg.model_path, PathBuf::from("/v"));
         assert_eq!(cfg.whisper_model_path, PathBuf::from("/w"));
         assert_eq!(cfg.gigaam_model_path, PathBuf::from("/g"));
         assert_eq!(cfg.gigaam_rnnt_model_path, PathBuf::from("/r"));
+        assert_eq!(cfg.gigaam_v4_ctc_model_path, PathBuf::from("/v4c"));
+        assert_eq!(cfg.gigaam_v4_rnnt_model_path, PathBuf::from("/v4r"));
         assert_eq!(cfg.qwen3asr_model_path, PathBuf::from("/q"));
         assert!(config_model_path_mut(&mut cfg, "totally-unknown").is_none());
     }
@@ -226,6 +283,14 @@ mod tests {
         assert_eq!(
             model_main_file("gigaam-rnnt", &base),
             Some(base.join("v3_e2e_rnnt_encoder.int8.onnx"))
+        );
+        assert_eq!(
+            model_main_file("gigaam-v4-ctc", &base),
+            Some(base.join("v4_ctc.int8.onnx"))
+        );
+        assert_eq!(
+            model_main_file("gigaam-v4-rnnt", &base),
+            Some(base.join("v4_rnnt_encoder.int8.onnx"))
         );
         assert_eq!(model_main_file("qwen3asr", &base), Some(base.join("tokenizer.json")));
         // Vosk / неизвестный — нет одного главного файла для size-проверки.

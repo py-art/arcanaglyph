@@ -19,6 +19,8 @@ use super::SpeechModelInfo;
 pub static MODEL: SpeechModelInfo = SpeechModelInfo {
     id: "vosk-ru-0.42",
     display_name: "Vosk Russian 0.42",
+    provider: "Alpha Cephei",
+    family: "vosk",
     transcriber_type: "vosk",
     default_filename: "vosk-model-ru-0.42",
     description: "Большая офлайн-модель русской речи. Точная (~5-10% WER), потоковая. \

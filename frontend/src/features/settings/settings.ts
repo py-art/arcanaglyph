@@ -31,7 +31,9 @@ import { getFormConfig, saveConfig } from './save-config';
 import { settingsState } from './state';
 
 // Движки с отдельными preload-тумблерами (порядок = порядок строк в UI).
-const PRELOAD_ENGINES = ['vosk', 'whisper', 'gigaam', 'gigaam-rnnt', 'qwen3asr'] as const;
+const PRELOAD_ENGINES = [
+  'vosk', 'whisper', 'gigaam-rnnt', 'gigaam', 'gigaam-v4-rnnt', 'gigaam-v4-ctc', 'qwen3asr',
+] as const;
 
 // DOM-события, на которые подписываются обработчики страницы.
 const EVENT_CLICK = 'click';
@@ -310,7 +312,8 @@ function initSettingsTabs(): void {
 function initToggleSwitches(checkChanges: () => void): void {
   ['s-auto-type', 's-debug', 's-vad-enabled', 's-remove-fillers',
    's-autostart', 's-start-minimized', 's-show-tray', 's-show-widget',
-   's-preload-vosk', 's-preload-whisper', 's-preload-gigaam', 's-preload-qwen3asr',
+   's-preload-vosk', 's-preload-whisper', 's-preload-gigaam-rnnt', 's-preload-gigaam',
+   's-preload-gigaam-v4-rnnt', 's-preload-gigaam-v4-ctc', 's-preload-qwen3asr',
   ].forEach(id => {
     const el = document.getElementById(id);
     if (!el) return;
@@ -354,6 +357,8 @@ function bindCancelButton(ui: SaveUi, checkChanges: () => void): void {
     document.getElementById('s-preload-whisper')!.classList.toggle('on', preloadOrig.includes('whisper'));
     document.getElementById('s-preload-gigaam')!.classList.toggle('on', preloadOrig.includes('gigaam'));
     document.getElementById('s-preload-gigaam-rnnt')!.classList.toggle('on', preloadOrig.includes('gigaam-rnnt'));
+    document.getElementById('s-preload-gigaam-v4-rnnt')!.classList.toggle('on', preloadOrig.includes('gigaam-v4-rnnt'));
+    document.getElementById('s-preload-gigaam-v4-ctc')!.classList.toggle('on', preloadOrig.includes('gigaam-v4-ctc'));
     document.getElementById('s-preload-qwen3asr')!.classList.toggle('on', preloadOrig.includes('qwen3asr'));
     checkChanges();
   });

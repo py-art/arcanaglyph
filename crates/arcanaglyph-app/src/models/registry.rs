@@ -21,7 +21,11 @@ use arcanaglyph_core::CoreConfig;
 ///
 /// Для Vosk/GigaAM/Qwen3-ASR — одна модель на движок: берём config-путь, а если он
 /// пуст — fallback на дефолтную локацию. Чистая функция — тестируема без диска.
-fn resolve_model_file_path(transcriber_type: &str, default_filename: &str, config: &CoreConfig) -> std::path::PathBuf {
+pub(crate) fn resolve_model_file_path(
+    transcriber_type: &str,
+    default_filename: &str,
+    config: &CoreConfig,
+) -> std::path::PathBuf {
     if transcriber_type == "whisper" {
         return config.models_base_dir.join(default_filename);
     }
@@ -70,6 +74,8 @@ pub fn get_models() -> Result<serde_json::Value, String> {
             serde_json::json!({
                 "id": m.id,
                 "display_name": m.display_name,
+                "provider": m.provider,
+                "family": m.family,
                 "transcriber_type": m.transcriber_type,
                 "default_filename": m.default_filename,
                 "description": m.description,
@@ -414,7 +420,16 @@ pub async fn download_model(
             extras: &extra_files,
             min_size,
         };
-        download_model_files(&ctx, &spec).await?;
+        if let Err(err) = download_model_files(&ctx, &spec).await {
+            // Технические детали — в лог; фронтенду отдаём понятное русское сообщение.
+            tracing::warn!(
+                "Не удалось скачать модель '{}' ({:?}): {}",
+                model_id,
+                err.kind,
+                err.detail
+            );
+            return Err(err.to_string());
+        }
     }
 
     // Авто-обновление config-пути для скачанной модели (детали — в doc хелпера).
@@ -427,6 +442,13 @@ pub async fn download_model(
             "model_id": model_id,
         }),
     );
+
+    // После ручного скачивания модели в настройках: если скачанная модель —
+    // активная в конфиге, а движок ещё не поднят (ошибка/не запущен), запускаем
+    // его автоматически тем же идемпотентным путём, что и `retry_engine_start`.
+    if config.transcriber.as_str() == model_info.transcriber_type {
+        crate::setup::engine_runtime::try_auto_start_after_download(&app);
+    }
 
     tracing::info!("Модель '{}' скачана ({} файлов)", model_id, total_files);
     Ok(())
@@ -444,7 +466,15 @@ mod tests {
         // Whisper → сам .bin-файл.
         assert_eq!(model_install_path("whisper", &main_dest, &dest_dir), main_dest);
         // Остальные движки → директория модели.
-        for t in ["vosk", "gigaam", "gigaam-rnnt", "qwen3asr", "totally-unknown"] {
+        for t in [
+            "vosk",
+            "gigaam",
+            "gigaam-rnnt",
+            "gigaam-v4-ctc",
+            "gigaam-v4-rnnt",
+            "qwen3asr",
+            "totally-unknown",
+        ] {
             assert_eq!(model_install_path(t, &main_dest, &dest_dir), dest_dir);
         }
     }
@@ -468,6 +498,14 @@ mod tests {
         let mut config = CoreConfig::default();
         assert!(apply_model_config_path(&mut config, "gigaam-rnnt", p.clone()));
         assert_eq!(config.gigaam_rnnt_model_path, p);
+
+        let mut config = CoreConfig::default();
+        assert!(apply_model_config_path(&mut config, "gigaam-v4-ctc", p.clone()));
+        assert_eq!(config.gigaam_v4_ctc_model_path, p);
+
+        let mut config = CoreConfig::default();
+        assert!(apply_model_config_path(&mut config, "gigaam-v4-rnnt", p.clone()));
+        assert_eq!(config.gigaam_v4_rnnt_model_path, p);
 
         let mut config = CoreConfig::default();
         assert!(apply_model_config_path(&mut config, "qwen3asr", p.clone()));
@@ -507,6 +545,23 @@ mod tests {
         assert!(!clear_model_config_path_if_matches(&mut config, "gigaam", &p));
         assert_eq!(config.gigaam_model_path, other);
 
+        // v4-движки чистят свои отдельные поля.
+        let p4 = PathBuf::from("/models/gigaam-v4-e2e-ctc");
+        let mut config = CoreConfig {
+            gigaam_v4_ctc_model_path: p4.clone(),
+            ..Default::default()
+        };
+        assert!(clear_model_config_path_if_matches(&mut config, "gigaam-v4-ctc", &p4));
+        assert_eq!(config.gigaam_v4_ctc_model_path, PathBuf::new());
+
+        let p4r = PathBuf::from("/models/gigaam-v4-e2e-rnnt");
+        let mut config = CoreConfig {
+            gigaam_v4_rnnt_model_path: p4r.clone(),
+            ..Default::default()
+        };
+        assert!(clear_model_config_path_if_matches(&mut config, "gigaam-v4-rnnt", &p4r));
+        assert_eq!(config.gigaam_v4_rnnt_model_path, PathBuf::new());
+
         // Неизвестный движок → false.
         let mut config = CoreConfig::default();
         assert!(!clear_model_config_path_if_matches(&mut config, "totally-unknown", &p));
@@ -532,6 +587,8 @@ mod tests {
             models_base_dir: PathBuf::from("/base"),
             gigaam_model_path: PathBuf::from("/custom/gigaam"),
             gigaam_rnnt_model_path: PathBuf::new(), // явно пусто → fallback
+            gigaam_v4_ctc_model_path: PathBuf::from("/custom/v4-ctc"),
+            gigaam_v4_rnnt_model_path: PathBuf::new(), // явно пусто → fallback
             ..Default::default()
         };
         // Непустой config-путь движка → берётся как есть.
@@ -543,6 +600,14 @@ mod tests {
         assert_eq!(
             resolve_model_file_path("gigaam-rnnt", "gigaam-v3-e2e-rnnt", &config),
             PathBuf::from("/base/gigaam-v3-e2e-rnnt")
+        );
+        assert_eq!(
+            resolve_model_file_path("gigaam-v4-ctc", "gigaam-v4-e2e-ctc", &config),
+            PathBuf::from("/custom/v4-ctc")
+        );
+        assert_eq!(
+            resolve_model_file_path("gigaam-v4-rnnt", "gigaam-v4-e2e-rnnt", &config),
+            PathBuf::from("/base/gigaam-v4-e2e-rnnt")
         );
     }
 

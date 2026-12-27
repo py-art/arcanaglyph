@@ -25,6 +25,25 @@ describe('model-badge', () => {
     expect(document.getElementById('model-badge')!.textContent).toBe('Vosk');
   });
 
+  it('updateModelBadge показывает короткие имена GigaAM v4 CTC и RNN-T', async () => {
+    mountModelBadge();
+    invokeMock.mockResolvedValue({
+      transcriber: 'gigaam-v4-rnnt',
+      gigaam_v4_rnnt_model_path: '/m/gigaam-v4-e2e-rnnt',
+      gigaam_v4_ctc_model_path: '/m/gigaam-v4-e2e-ctc',
+    });
+    await updateModelBadge();
+    expect(document.getElementById('model-badge')!.textContent).toBe('GigaAM v4 RNN-T');
+
+    invokeMock.mockResolvedValue({
+      transcriber: 'gigaam-v4-ctc',
+      gigaam_v4_rnnt_model_path: '/m/gigaam-v4-e2e-rnnt',
+      gigaam_v4_ctc_model_path: '/m/gigaam-v4-e2e-ctc',
+    });
+    await updateModelBadge();
+    expect(document.getElementById('model-badge')!.textContent).toBe('GigaAM v4 CTC');
+  });
+
   it('updateModelBadge для неизвестного filename показывает сам filename', async () => {
     mountModelBadge();
     invokeMock.mockResolvedValue({ transcriber: 'gigaam', gigaam_model_path: '/m/custom-model' });

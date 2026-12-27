@@ -80,7 +80,8 @@ export async function applyEngineAvailability(): Promise<void> {
   const valueToModelId = (value: string): string | null => {
     if (value === ENGINE_WHISPER_TINY) return ENGINE_WHISPER_TINY;
     if (value === 'whisper-large') return 'whisper-large-v3-turbo';
-    // Для vosk/gigaam/qwen3asr берём первую модель с подходящим transcriber_type.
+    // Для vosk/gigaam/gigaam-rnnt/gigaam-v4-*/qwen3asr берём первую модель
+    // с подходящим transcriber_type.
     const m = models.find(mm => mm.transcriber_type === value);
     return m ? m.id : null;
   };
@@ -117,21 +118,23 @@ export async function applyEngineAvailability(): Promise<void> {
  */
 export function updatePreloadLocks(transcriber: string): void {
   transcriber = normalizeTranscriber(transcriber);
-  const voskToggle = document.getElementById('s-preload-vosk');
-  const whisperToggle = document.getElementById('s-preload-whisper');
-  const gigaamToggle = document.getElementById('s-preload-gigaam');
-  const gigaamRnntToggle = document.getElementById('s-preload-gigaam-rnnt');
-  const qwen3asrToggle = document.getElementById('s-preload-qwen3asr');
-  if (!voskToggle || !whisperToggle || !gigaamToggle || !gigaamRnntToggle || !qwen3asrToggle) return;
-  voskToggle.classList.toggle(CLASS_LOCKED, transcriber === 'vosk');
-  whisperToggle.classList.toggle(CLASS_LOCKED, transcriber === ENGINE_WHISPER);
-  gigaamToggle.classList.toggle(CLASS_LOCKED, transcriber === 'gigaam');
-  gigaamRnntToggle.classList.toggle(CLASS_LOCKED, transcriber === 'gigaam-rnnt');
-  qwen3asrToggle.classList.toggle(CLASS_LOCKED, transcriber === 'qwen3asr');
-  // Модель по умолчанию всегда ON
-  if (transcriber === 'vosk') voskToggle.classList.add('on');
-  if (transcriber === ENGINE_WHISPER) whisperToggle.classList.add('on');
-  if (transcriber === 'gigaam') gigaamToggle.classList.add('on');
-  if (transcriber === 'gigaam-rnnt') gigaamRnntToggle.classList.add('on');
-  if (transcriber === 'qwen3asr') qwen3asrToggle.classList.add('on');
+  // Пары «id preload-тумблера → имя движка». Отсутствие отдельного элемента
+  // (частичный DOM) не мешает обработать остальные.
+  const toggles: Array<[string, string]> = [
+    ['s-preload-vosk', 'vosk'],
+    ['s-preload-whisper', ENGINE_WHISPER],
+    ['s-preload-gigaam', 'gigaam'],
+    ['s-preload-gigaam-rnnt', 'gigaam-rnnt'],
+    ['s-preload-gigaam-v4-rnnt', 'gigaam-v4-rnnt'],
+    ['s-preload-gigaam-v4-ctc', 'gigaam-v4-ctc'],
+    ['s-preload-qwen3asr', 'qwen3asr'],
+  ];
+  for (const [id, engine] of toggles) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    const active = transcriber === engine;
+    el.classList.toggle(CLASS_LOCKED, active);
+    // Модель по умолчанию всегда ON
+    if (active) el.classList.add('on');
+  }
 }

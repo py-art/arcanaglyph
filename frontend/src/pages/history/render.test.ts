@@ -95,12 +95,19 @@ describe('history/render', () => {
         },
       ]);
       renderHistoryEntries(opts);
-      // 1 существующая (gigaam) + 4 нераспознанных (vosk/whisper/gigaam-rnnt/qwen3asr)
+      // 1 существующая (gigaam) + 6 нераспознанных
+      // (vosk/whisper/gigaam-rnnt/gigaam-v4-rnnt/gigaam-v4-ctc/qwen3asr)
       const options = opts.historyList.querySelectorAll('.custom-select-option');
-      expect(options.length).toBe(5);
+      expect(options.length).toBe(7);
       const vosk = opts.historyList.querySelector('.custom-select-option[data-type="vosk"]')!;
       expect(vosk.getAttribute('data-has-text')).toBe('false');
       expect(vosk.textContent).toContain('history.not_recognized');
+      const v4rnnt = opts.historyList.querySelector('.custom-select-option[data-type="gigaam-v4-rnnt"]')!;
+      expect(v4rnnt).not.toBeNull();
+      expect(v4rnnt.textContent).toContain('GigaAM v4 RNN-T');
+      const v4ctc = opts.historyList.querySelector('.custom-select-option[data-type="gigaam-v4-ctc"]')!;
+      expect(v4ctc).not.toBeNull();
+      expect(v4ctc.textContent).toContain('GigaAM v4 CTC');
     });
 
     it('показывает кнопку «Распознать» когда текста нет, но есть аудио', () => {

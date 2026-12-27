@@ -53,7 +53,9 @@ describe('preloadChangedEngines', () => {
 
 describe('updatePreloadLocks', () => {
   beforeEach(() => {
-    for (const t of ['vosk', 'whisper', 'gigaam', 'gigaam-rnnt', 'qwen3asr']) {
+    for (const t of [
+      'vosk', 'whisper', 'gigaam', 'gigaam-rnnt', 'gigaam-v4-rnnt', 'gigaam-v4-ctc', 'qwen3asr',
+    ]) {
       const el = document.createElement('div');
       el.id = `s-preload-${t}`;
       document.body.appendChild(el);
@@ -71,6 +73,19 @@ describe('updatePreloadLocks', () => {
     updatePreloadLocks('whisper-tiny');
     expect(document.getElementById('s-preload-whisper')!.classList.contains('locked')).toBe(true);
   });
+
+  it('блокирует и включает тумблер активного движка v4 (RNN-T и CTC)', () => {
+    updatePreloadLocks('gigaam-v4-rnnt');
+    expect(document.getElementById('s-preload-gigaam-v4-rnnt')!.classList.contains('locked')).toBe(true);
+    expect(document.getElementById('s-preload-gigaam-v4-rnnt')!.classList.contains('on')).toBe(true);
+    expect(document.getElementById('s-preload-gigaam-v4-ctc')!.classList.contains('locked')).toBe(false);
+    expect(document.getElementById('s-preload-gigaam-rnnt')!.classList.contains('locked')).toBe(false);
+
+    updatePreloadLocks('gigaam-v4-ctc');
+    expect(document.getElementById('s-preload-gigaam-v4-ctc')!.classList.contains('locked')).toBe(true);
+    expect(document.getElementById('s-preload-gigaam-v4-ctc')!.classList.contains('on')).toBe(true);
+    expect(document.getElementById('s-preload-gigaam-v4-rnnt')!.classList.contains('locked')).toBe(false);
+  });
 });
 
 describe('applyEngineAvailability', () => {
@@ -84,7 +99,10 @@ describe('applyEngineAvailability', () => {
   beforeEach(() => {
     const sel = document.createElement('div');
     sel.id = 's-transcriber';
-    sel.append(makeOption('vosk'), makeOption('gigaam'), makeOption('qwen3asr'));
+    sel.append(
+      makeOption('vosk'), makeOption('gigaam'), makeOption('qwen3asr'),
+      makeOption('gigaam-v4-rnnt'), makeOption('gigaam-v4-ctc'),
+    );
     document.body.appendChild(sel);
   });
 
@@ -117,5 +135,33 @@ describe('applyEngineAvailability', () => {
     invokeMock.mockImplementation(() => Promise.resolve([]));
     await applyEngineAvailability();
     expect(document.querySelector<HTMLElement>('[data-value="vosk"]')!.classList.contains('option--disabled')).toBe(false);
+  });
+
+  it('v4-опции disabled «нет модели» до скачивания и активны после', async () => {
+    let v4CtcInstalled = false;
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'get_compiled_engines') return Promise.resolve(['gigaam-v4-rnnt', 'gigaam-v4-ctc']);
+      if (cmd === 'get_models') {
+        return Promise.resolve([
+          { id: 'gigaam-v4-e2e-rnnt', transcriber_type: 'gigaam-v4-rnnt', installed: true },
+          { id: 'gigaam-v4-e2e-ctc', transcriber_type: 'gigaam-v4-ctc', installed: v4CtcInstalled },
+        ]);
+      }
+      return Promise.resolve(null);
+    });
+
+    await applyEngineAvailability();
+
+    const rnnt = document.querySelector<HTMLElement>('[data-value="gigaam-v4-rnnt"]')!;
+    const ctc = document.querySelector<HTMLElement>('[data-value="gigaam-v4-ctc"]')!;
+    expect(rnnt.classList.contains('option--disabled')).toBe(false);
+    expect(ctc.classList.contains('option--disabled')).toBe(true);
+    expect(ctc.getAttribute('data-disabled-label')).toContain('model_not_installed');
+
+    // модель CTC скачали → опция становится активной
+    v4CtcInstalled = true;
+    await applyEngineAvailability();
+    expect(ctc.classList.contains('option--disabled')).toBe(false);
+    expect(ctc.hasAttribute('data-disabled-label')).toBe(false);
   });
 });

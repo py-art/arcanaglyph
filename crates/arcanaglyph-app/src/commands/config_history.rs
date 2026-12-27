@@ -456,10 +456,17 @@ mod tests {
     /// выхода нет (все движки доступны) — тест тогда ничего не проверяет.
     #[tokio::test]
     async fn retranscribe_rejects_engine_not_compiled() {
-        let Some(uncompiled) = ["vosk", "whisper", "gigaam", "gigaam-rnnt", "qwen3asr"]
-            .into_iter()
-            .find(|id| !TranscriberType::compiled_engines().iter().any(|t| t.as_str() == *id))
-        else {
+        let Some(uncompiled) = [
+            "vosk",
+            "whisper",
+            "gigaam",
+            "gigaam-rnnt",
+            "gigaam-v4-ctc",
+            "gigaam-v4-rnnt",
+            "qwen3asr",
+        ]
+        .into_iter()
+        .find(|id| !TranscriberType::compiled_engines().iter().any(|t| t.as_str() == *id)) else {
             return;
         };
 

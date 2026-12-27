@@ -18,6 +18,8 @@ use super::SpeechModelInfo;
 pub static MODEL: SpeechModelInfo = SpeechModelInfo {
     id: "gigaam-v3-e2e-rnnt",
     display_name: "GigaAM v3 E2E RNN-T",
+    provider: "SberDevices",
+    family: "gigaam",
     transcriber_type: "gigaam-rnnt",
     default_filename: "gigaam-v3-e2e-rnnt",
     description: "Самая точная для русского (SberDevices). WER ~8.4%, RNN-T-декод, пунктуация, INT8.",

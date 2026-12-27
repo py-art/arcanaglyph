@@ -1,14 +1,19 @@
 // crates/arcanaglyph-core/src/gigaam/transcriber_rnnt.rs
 //
-// Транскрайбер на основе GigaAM v3 E2E RNN-T (ONNX, высокоточный для русского).
-// Точнее CTC-варианта (WER ~8.4% vs ~9.2%), но тяжелее: вместо одного argmax-
+// Транскрайбер на основе GigaAM E2E RNN-T (ONNX, v3 и v4).
+// Точнее CTC-варианта (WER ~8.4% vs ~9.2% у v3), но тяжелее: вместо одного argmax-
 // прохода — авторегрессивный greedy-декод (encoder → frame-loop с decoder + joint).
 //
-// Модель — три ONNX-файла (istupakov/gigaam-v3-onnx, INT8):
+// Модель v3 — три ONNX-файла (istupakov/gigaam-v3-onnx, INT8):
 //   v3_e2e_rnnt_encoder.int8.onnx — audio_signal[1,64,T],length[1] → encoded[1,768,T'],encoded_len
 //   v3_e2e_rnnt_decoder.int8.onnx — x:i64[1,1], h.1/c.1:f32[1,1,320] → dec:f32[1,1,320], h, c
 //   v3_e2e_rnnt_joint.int8.onnx   — enc:f32[1,768,1], dec:f32[1,320,1] → joint:f32[1,1,1,1025]
 // + словарь v3_e2e_rnnt_vocab.txt (1025 строк, индексы 0..1024; blank "<blk>" = последний, 1024).
+//
+// Модель v4 E2E (istupakov/gigaam-v4-onnx, INT8) — те же имена входов/выходов, но:
+//   v4_rnnt_encoder.int8.onnx (БЕЗ _e2e в имени!) → encoded_len имеет тип INT32 (у v3 INT64);
+//   v4_rnnt_e2e_decoder.int8.onnx, v4_rnnt_e2e_joint.int8.onnx, v4_rnnt_e2e_vocab.txt;
+//   лимит эмиссий на кадр — 10 токенов (у v3 — 3), см. `RnntProfile::max_tokens_per_step`.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -22,27 +27,76 @@ use crate::transcriber::ort_session;
 
 use super::{mel, session_opt_level};
 
-// Размерности из ONNX-графов (фиксированы экспортом istupakov).
+// Размерности из ONNX-графов (фиксированы экспортом istupakov, одинаковы для v3 и v4).
 const ENC_DIM: usize = 768; // размер кадра энкодера
 const PRED_HIDDEN: usize = 320; // скрытое состояние prediction-network (LSTM)
-const MAX_TOKENS_PER_STEP: usize = 3; // потолок эмиссий на один кадр энкодера
 
-/// Транскрайбер GigaAM v3 E2E RNN-T (SberDevices, ONNX Runtime).
+/// Профиль RNN-T-модели: имена файлов и потолок эмиссий на кадр энкодера.
+/// Позволяет одному транскрайберу обслуживать v3 и v4 без дублирования кода.
+#[derive(Debug, Clone, Copy)]
+struct RnntProfile {
+    /// Метка версии для логов (v3 / v4).
+    version: &'static str,
+    encoder_file: &'static str,
+    decoder_file: &'static str,
+    joint_file: &'static str,
+    vocab_file: &'static str,
+    /// Потолок эмиссий не-blank токенов на один кадр энкодера.
+    max_tokens_per_step: usize,
+}
+
+/// GigaAM v3 E2E RNN-T: четыре файла `v3_e2e_rnnt_*`, до 3 токенов на кадр.
+const PROFILE_V3: RnntProfile = RnntProfile {
+    version: "v3",
+    encoder_file: "v3_e2e_rnnt_encoder.int8.onnx",
+    decoder_file: "v3_e2e_rnnt_decoder.int8.onnx",
+    joint_file: "v3_e2e_rnnt_joint.int8.onnx",
+    vocab_file: "v3_e2e_rnnt_vocab.txt",
+    max_tokens_per_step: 3,
+};
+
+/// GigaAM v4 E2E RNN-T: энкодер лежит в `v4_rnnt_encoder.int8.onnx` (без `_e2e`),
+/// decoder/joint — в `v4_rnnt_e2e_*`, до 10 токенов на кадр (config.json v4).
+const PROFILE_V4_E2E: RnntProfile = RnntProfile {
+    version: "v4",
+    encoder_file: "v4_rnnt_encoder.int8.onnx",
+    decoder_file: "v4_rnnt_e2e_decoder.int8.onnx",
+    joint_file: "v4_rnnt_e2e_joint.int8.onnx",
+    vocab_file: "v4_rnnt_e2e_vocab.txt",
+    max_tokens_per_step: 10,
+};
+
+/// Транскрайбер GigaAM E2E RNN-T (SberDevices, ONNX Runtime).
 pub struct GigaAmRnntTranscriber {
     encoder: Mutex<Session>,
     decoder: Mutex<Session>,
     joint: Mutex<Session>,
     vocab: Vec<String>,
+    /// Потолок эмиссий на кадр: 3 у v3, 10 у v4.
+    max_tokens_per_step: usize,
 }
 
 impl GigaAmRnntTranscriber {
-    /// Создаёт транскрайбер: загружает encoder/decoder/joint ONNX и словарь.
+    /// Создаёт транскрайбер v3: загружает encoder/decoder/joint ONNX и словарь.
     /// Директория должна содержать четыре файла v3_e2e_rnnt_*.
     pub fn new(model_dir: &Path) -> Result<Self, ArcanaError> {
-        let encoder_path = model_dir.join("v3_e2e_rnnt_encoder.int8.onnx");
-        let decoder_path = model_dir.join("v3_e2e_rnnt_decoder.int8.onnx");
-        let joint_path = model_dir.join("v3_e2e_rnnt_joint.int8.onnx");
-        let vocab_path = model_dir.join("v3_e2e_rnnt_vocab.txt");
+        Self::with_profile(model_dir, PROFILE_V3)
+    }
+
+    /// Создаёт транскрайбер v4 E2E RNN-T: директория должна содержать
+    /// v4_rnnt_encoder.int8.onnx, v4_rnnt_e2e_{decoder,joint}.int8.onnx и
+    /// v4_rnnt_e2e_vocab.txt.
+    pub fn new_v4_e2e(model_dir: &Path) -> Result<Self, ArcanaError> {
+        Self::with_profile(model_dir, PROFILE_V4_E2E)
+    }
+
+    /// Общий конструктор по профилю модели: проверка файлов, загрузка трёх
+    /// ONNX-сессий и словаря.
+    fn with_profile(model_dir: &Path, profile: RnntProfile) -> Result<Self, ArcanaError> {
+        let encoder_path = model_dir.join(profile.encoder_file);
+        let decoder_path = model_dir.join(profile.decoder_file);
+        let joint_path = model_dir.join(profile.joint_file);
+        let vocab_path = model_dir.join(profile.vocab_file);
 
         for p in [&encoder_path, &decoder_path, &joint_path, &vocab_path] {
             if !p.exists() {
@@ -53,7 +107,7 @@ impl GigaAmRnntTranscriber {
             }
         }
 
-        tracing::info!("Загрузка GigaAM v3 RNN-T из: {:?}", model_dir);
+        tracing::info!("Загрузка GigaAM {} RNN-T из: {:?}", profile.version, model_dir);
 
         let n_threads = ort_session::default_threads();
         let opt_level = session_opt_level();
@@ -71,7 +125,8 @@ impl GigaAmRnntTranscriber {
             .collect();
 
         tracing::info!(
-            "GigaAM v3 RNN-T загружена: {} токенов, {} потоков",
+            "GigaAM {} RNN-T загружена: {} токенов, {} потоков",
+            profile.version,
             vocab.len(),
             n_threads
         );
@@ -81,6 +136,7 @@ impl GigaAmRnntTranscriber {
             decoder: Mutex::new(decoder),
             joint: Mutex::new(joint),
             vocab,
+            max_tokens_per_step: profile.max_tokens_per_step,
         })
     }
 }
@@ -111,10 +167,17 @@ impl Transcriber for GigaAmRnntTranscriber {
                 .try_extract_tensor::<f32>()
                 .map_err(|e| ArcanaError::Recognizer(format!("Ошибка извлечения encoded: {}", e)))?;
             // Число валидных кадров берём из encoded_len (а не из формы — паддинг).
+            // v3 отдаёт INT64, v4 — INT32: пробуем оба типа, иначе fallback на форму.
             let t_valid = outputs["encoded_len"]
                 .try_extract_tensor::<i64>()
                 .ok()
                 .and_then(|(_, l)| l.first().copied())
+                .or_else(|| {
+                    outputs["encoded_len"]
+                        .try_extract_tensor::<i32>()
+                        .ok()
+                        .and_then(|(_, l)| l.first().map(|&v| v as i64))
+                })
                 .map(|v| v as usize);
             extract_encoder_frames(shape, data, t_valid)
         };
@@ -131,7 +194,8 @@ impl Transcriber for GigaAmRnntTranscriber {
 
 impl GigaAmRnntTranscriber {
     /// Greedy transducer decode: по каждому кадру энкодера крутим decoder+joint,
-    /// эмитим до MAX_TOKENS_PER_STEP не-blank токенов, обновляя LSTM-состояние.
+    /// эмитим до `max_tokens_per_step` (3 у v3, 10 у v4) не-blank токенов,
+    /// обновляя LSTM-состояние.
     fn greedy_decode(&self, encoded: &[Vec<f32>]) -> Result<Vec<usize>, ArcanaError> {
         let mut decoder = self.decoder.lock().map_err(super::mutex_poisoned)?;
         let mut joint = self.joint.lock().map_err(super::mutex_poisoned)?;
@@ -158,7 +222,7 @@ impl GigaAmRnntTranscriber {
 
         for enc_t in encoded {
             let mut emitted = 0usize;
-            while emitted < MAX_TOKENS_PER_STEP {
+            while emitted < self.max_tokens_per_step {
                 let logits = run_joint(&mut joint, enc_t, &dec)?;
                 let k = argmax(&logits);
                 if k == blank_id {
@@ -352,5 +416,46 @@ mod tests {
         // Текст может быть пустым/мусорным на синтетике — важно, что путь прошёл
         // без ORT shape-ошибок и greedy-loop отработал.
         println!("RNN-T smoke output: {out:?}");
+    }
+
+    #[test]
+    fn v4_e2e_profile_matches_real_files_and_limits() {
+        // Контракт v4: энкодер без `_e2e` в имени, decoder/joint с `_e2e`,
+        // потолок эмиссий 10 (у v3 — 3).
+        assert_eq!(PROFILE_V4_E2E.encoder_file, "v4_rnnt_encoder.int8.onnx");
+        assert_eq!(PROFILE_V4_E2E.decoder_file, "v4_rnnt_e2e_decoder.int8.onnx");
+        assert_eq!(PROFILE_V4_E2E.joint_file, "v4_rnnt_e2e_joint.int8.onnx");
+        assert_eq!(PROFILE_V4_E2E.vocab_file, "v4_rnnt_e2e_vocab.txt");
+        assert_eq!(PROFILE_V4_E2E.max_tokens_per_step, 10);
+        assert_eq!(PROFILE_V3.max_tokens_per_step, 3);
+        assert_eq!(PROFILE_V3.encoder_file, "v3_e2e_rnnt_encoder.int8.onnx");
+    }
+
+    // Интеграционный smoke-test v4 E2E RNN-T: требует скачанную модель в каталоге
+    // из ARCANA_GIGAAM_V4_DIR (v4_rnnt_encoder.int8.onnx + v4_rnnt_e2e_*). Гоняет
+    // весь путь encoder→decoder→joint→greedy на синтетическом сигнале.
+    // Запуск:
+    //   ARCANA_GIGAAM_V4_DIR=/tmp/opencode/gigaam-v4-check \
+    //   LIBRARY_PATH=/usr/local/lib cargo test -p arcanaglyph-core \
+    //     transcriber_rnnt::tests::smoke_v4 -- --ignored --nocapture
+    #[test]
+    #[ignore = "требует скачанную v4-модель в ARCANA_GIGAAM_V4_DIR"]
+    fn smoke_v4_transcribe_runs_without_shape_errors() {
+        let dir = match std::env::var("ARCANA_GIGAAM_V4_DIR") {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        let transcriber = GigaAmRnntTranscriber::new_v4_e2e(std::path::Path::new(&dir)).expect("загрузка v4 RNN-T");
+        let n = 24_000usize;
+        let samples: Vec<i16> = (0..n)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                let s = 0.3 * (2.0 * std::f32::consts::PI * 180.0 * t).sin()
+                    + 0.2 * (2.0 * std::f32::consts::PI * 320.0 * t).sin();
+                (s * 12_000.0) as i16
+            })
+            .collect();
+        let out = transcriber.transcribe(&samples, 16_000).expect("transcribe вернул Err");
+        println!("GigaAM v4 RNN-T smoke output: {out:?}");
     }
 }

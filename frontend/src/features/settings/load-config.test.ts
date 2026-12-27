@@ -41,6 +41,9 @@ describe('load-config', () => {
       expect(snap.widget_position).toBe('bottom-center');
       expect(snap.show_tray).toBe(true);
       expect(snap.models_base_dir).toBe('');
+      // новые поля путей v4 безопасно дефолтятся в '' при их отсутствии
+      expect(snap.gigaam_v4_ctc_model_path).toBe('');
+      expect(snap.gigaam_v4_rnnt_model_path).toBe('');
     });
 
     it('сохраняет явно заданные значения и копирует mic_gain_per_device', () => {
@@ -56,8 +59,12 @@ describe('load-config', () => {
         show_widget: false,
         widget_position: 'top-center',
         show_tray: false,
+        gigaam_v4_ctc_model_path: '/m/v4-ctc',
+        gigaam_v4_rnnt_model_path: '/m/v4-rnnt',
       });
       expect(snap.vad_enabled).toBe(false);
+      expect(snap.gigaam_v4_ctc_model_path).toBe('/m/v4-ctc');
+      expect(snap.gigaam_v4_rnnt_model_path).toBe('/m/v4-rnnt');
       expect(snap.vad_silence_secs).toBe(5);
       expect(snap.remove_fillers).toBe(false);
       expect(snap.mic_gain).toBe(2.5);
@@ -112,7 +119,8 @@ describe('load-config', () => {
         's-auto-type', 's-debug', 's-vad-enabled', 's-remove-fillers',
         's-autostart', 's-start-minimized', 's-show-widget', 's-show-tray',
         's-preload-vosk', 's-preload-whisper', 's-preload-gigaam',
-        's-preload-gigaam-rnnt', 's-preload-qwen3asr',
+        's-preload-gigaam-rnnt', 's-preload-gigaam-v4-rnnt',
+        's-preload-gigaam-v4-ctc', 's-preload-qwen3asr',
       ]) toggle(id);
     }
 
@@ -152,6 +160,8 @@ describe('load-config', () => {
       expect(document.getElementById('s-preload-vosk')!.classList.contains('on')).toBe(true);
       expect(document.getElementById('s-preload-gigaam')!.classList.contains('on')).toBe(true);
       expect(document.getElementById('s-preload-whisper')!.classList.contains('on')).toBe(false);
+      expect(document.getElementById('s-preload-gigaam-v4-rnnt')!.classList.contains('on')).toBe(false);
+      expect(document.getElementById('s-preload-gigaam-v4-ctc')!.classList.contains('on')).toBe(false);
       // UI-обвязка вызвана после заполнения полей
       expect(setCustomSelectValue).toHaveBeenCalledWith('s-transcriber', 'gigaam');
       expect(setCustomSelectValue).toHaveBeenCalledWith('s-language', 'ru'); // i18n-фолбэк
@@ -159,6 +169,23 @@ describe('load-config', () => {
       expect(refreshMicDevice).toHaveBeenCalledWith(cfg);
       expect(resetSaveButtons).toHaveBeenCalled();
       expect(renderModelCards).toHaveBeenCalled();
+    });
+
+    it('включает preload-тумблеры v4: по списку preload_models и для активного движка', async () => {
+      buildSettingsDom();
+      const cfg = {
+        transcriber: 'gigaam-v4-rnnt', sample_rate: 16000, max_record_secs: 120,
+        preload_models: ['gigaam-v4-ctc'],
+      };
+      invokeMock.mockImplementation((cmd: string) =>
+        cmd === 'load_config' ? Promise.resolve(cfg) : Promise.resolve({}));
+
+      await loadSettings({ resetSaveButtons: vi.fn() });
+
+      // активный v4 RNN-T включён принудительно, v4 CTC — из preload_models
+      expect(document.getElementById('s-preload-gigaam-v4-rnnt')!.classList.contains('on')).toBe(true);
+      expect(document.getElementById('s-preload-gigaam-v4-ctc')!.classList.contains('on')).toBe(true);
+      expect(document.getElementById('s-preload-gigaam-rnnt')!.classList.contains('on')).toBe(false);
     });
 
     it('CPU-фичи: запрос один раз, затем кэш; при сбое backend’а — fallback', async () => {

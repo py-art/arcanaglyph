@@ -47,6 +47,81 @@ pub fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, ArcanaErr
         .map_err(|e| ArcanaError::Internal(format!("reqwest client: {e}")))
 }
 
+/// Маршрут HTTP-клиента для скачивания моделей.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpRoute {
+    /// Системный маршрут: env-прокси → системный прокси ОС → прямое соединение.
+    System,
+    /// Принудительно напрямую, без прокси (`.no_proxy()`).
+    Direct,
+}
+
+/// Готовый клиент скачивания модели и признак, что системный маршрут реально
+/// может идти через прокси (тогда при транспортной ошибке имеет смысл повтор
+/// напрямую).
+pub struct RouteClient {
+    pub client: reqwest::Client,
+    pub uses_proxy: bool,
+}
+
+/// Короткий connect timeout: не ждём минутами мёртвый прокси/хост.
+pub const MODEL_DOWNLOAD_CONNECT_TIMEOUT_SECS: u64 = 10;
+/// Idle/read timeout: обрыв, если данные перестали идти. НЕ общий таймаут —
+/// скачивание 250 МБ на медленном канале может идти долго, пока есть прогресс.
+pub const MODEL_DOWNLOAD_READ_TIMEOUT_SECS: u64 = 60;
+
+/// Собирает свежий HTTP-клиент для скачивания модели.
+///
+/// Каждый вызов создаёт НОВЫЙ клиент: так подхватываются изменения прокси/VPN
+/// (например включённый системный прокси в GNOME) без перезапуска приложения.
+/// В отличие от [`build_http_client`] здесь НЕТ общего `timeout`: стоят только
+/// `connect_timeout` и `read_timeout`, чтобы долгая загрузка большого файла не
+/// обрывалась по общему дедлайну. Маршрут `Direct` полностью отключает прокси
+/// (`.no_proxy()`) — резервная попытка при транспортной ошибке системного маршрута.
+pub fn build_model_download_client(route: HttpRoute) -> Result<RouteClient, ArcanaError> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(format!("arcanaglyph/{}", crate::updater::APP_VERSION))
+        .connect_timeout(Duration::from_secs(MODEL_DOWNLOAD_CONNECT_TIMEOUT_SECS))
+        .read_timeout(Duration::from_secs(MODEL_DOWNLOAD_READ_TIMEOUT_SECS));
+
+    let mut uses_proxy = false;
+    match route {
+        HttpRoute::Direct => {
+            builder = builder.no_proxy();
+            tracing::debug!("HTTP-клиент загрузки моделей: прямое соединение (без прокси)");
+        }
+        HttpRoute::System => {
+            // env-прокси reqwest найдёт сам; системный добавляем явно, только
+            // когда env пуст (как в build_http_client).
+            if env_proxy_present() {
+                uses_proxy = true;
+                tracing::debug!("HTTP-клиент загрузки моделей: proxy из переменных окружения");
+            } else if let Some(url) = system_proxy_url() {
+                match reqwest::Proxy::all(&url) {
+                    Ok(proxy) => {
+                        uses_proxy = true;
+                        tracing::info!("HTTP-клиент загрузки моделей: системный прокси {url}");
+                        builder = builder.proxy(proxy);
+                    }
+                    Err(e) => {
+                        tracing::warn!("Системный прокси {url} невалиден ({e}) — иду напрямую");
+                    }
+                }
+            } else {
+                // На Windows/macOS reqwest с фичей system-proxy сам читает
+                // системный прокси — считаем, что прямой повтор может отличаться.
+                uses_proxy = cfg!(any(target_os = "windows", target_os = "macos"));
+                tracing::debug!("HTTP-клиент загрузки моделей: прокси не задан, прямое соединение");
+            }
+        }
+    }
+
+    let client = builder
+        .build()
+        .map_err(|e| ArcanaError::Internal(format!("reqwest client: {e}")))?;
+    Ok(RouteClient { client, uses_proxy })
+}
+
 /// Есть ли в окружении хоть одна непустая proxy-переменная, которую reqwest
 /// читает сам. Имена — те же, что проверяет reqwest (верхний и нижний регистр).
 fn env_proxy_present() -> bool {
@@ -235,6 +310,15 @@ mod tests {
         // умер бы вместо обхода через прямое соединение).
         assert!(build_http_client(10).is_ok());
         assert!(build_http_client(600).is_ok());
+    }
+
+    #[test]
+    fn build_model_download_client_supports_both_routes() {
+        // Свежий клиент строится для системного маршрута и для прямого;
+        // прямой маршрут никогда не помечается как «через прокси».
+        let _system = build_model_download_client(HttpRoute::System).expect("system client");
+        let direct = build_model_download_client(HttpRoute::Direct).expect("direct client");
+        assert!(!direct.uses_proxy);
     }
 
     #[test]

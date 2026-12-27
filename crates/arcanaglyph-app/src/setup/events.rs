@@ -22,7 +22,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::broadcast;
 
 /// Метка окна виджета записи (совпадает с меткой в `tauri.conf.json`).
-const WIDGET_WINDOW_LABEL: &str = "widget";
+pub(crate) const WIDGET_WINDOW_LABEL: &str = "widget";
 /// Задержка перед первой проверкой обновлений, секунды (даём engine догрузиться).
 const UPDATE_CHECK_INITIAL_DELAY_SECS: u64 = 60;
 
@@ -192,7 +192,7 @@ pub fn spawn_update_checker(app_handle: AppHandle, history_db: Arc<HistoryDB>) {
 /// завершения процесса. Заменяет прежний UDP :9002 + bash-скрипты с `nc` —
 /// больше нет ни жёстко зашитого порта, ни внешних скриптов.
 #[cfg(target_os = "linux")]
-pub fn spawn_trigger_listener(engine_state: EngineState) {
+pub fn spawn_trigger_listener(app_handle: AppHandle, engine_state: EngineState) {
     tauri::async_runtime::spawn(async move {
         let path = match CoreConfig::trigger_socket_path() {
             Some(p) => p,
@@ -222,18 +222,24 @@ pub fn spawn_trigger_listener(engine_state: EngineState) {
         let mut buf = [0u8; RECV_BUF_SIZE];
         tracing::info!("Слушаю IPC-триггеры на {}", path.display());
         loop {
-            if let Ok(n) = socket.recv(&mut buf).await
-                && let Some(engine) = engine_state.get()
-            {
+            if let Ok(n) = socket.recv(&mut buf).await {
                 let msg = String::from_utf8_lossy(&buf[0..n]);
                 // Диагностика double-trigger: лог каждой датаграммы с содержимым.
                 // Позволяет соотнести с tauri-shortcut логами и call_id из
                 // engine.rs trigger().
                 tracing::info!(source = "uds", payload = %msg.trim(), "IPC packet received");
-                if msg.contains("pause") {
-                    engine.pause();
-                } else if msg.contains("trigger") {
-                    engine.trigger();
+                let is_pause = msg.contains("pause");
+                let is_trigger = msg.contains("trigger");
+                if let Some(engine) = engine_state.get() {
+                    if is_pause {
+                        engine.pause();
+                    } else if is_trigger {
+                        engine.trigger();
+                    }
+                } else if is_trigger && !is_pause {
+                    // Запись без готового движка: подсказка в виджете; pause не подсказываем.
+                    tracing::info!(source = "uds", "IPC-триггер: движок не готов — показываю подсказку");
+                    crate::setup::engine_runtime::notify_engine_not_ready(&app_handle);
                 }
             }
         }

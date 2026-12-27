@@ -18,6 +18,8 @@ use super::SpeechModelInfo;
 pub static MODEL: SpeechModelInfo = SpeechModelInfo {
     id: "whisper-large-v3-turbo",
     display_name: "Whisper Large V3 Turbo",
+    provider: "OpenAI",
+    family: "whisper",
     transcriber_type: "whisper",
     default_filename: "ggml-large-v3-turbo.bin",
     description: "Высокоточная модель от OpenAI. Лучший баланс скорости и качества среди Whisper моделей.",
