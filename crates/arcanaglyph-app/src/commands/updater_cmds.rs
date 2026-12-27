@@ -1,7 +1,7 @@
 // crates/arcanaglyph-app/src/commands/updater_cmds.rs
 //
-// Команды UI-баннера обновлений: ручная проверка, dismiss, открытие release
-// notes, безопасная установка скачанного артефакта (проверка SHA-256, без
+// Команды UI-баннера обновлений: dismiss, открытие release notes,
+// безопасная установка скачанного артефакта (проверка SHA-256, без
 // install.sh; системный .deb — через системный polkit-диалог pkexec, с
 // fallback на ручную команду), restart_app.
 // Реальное обновление state крутится в `crate::updater` — здесь только Tauri-обёртки.
@@ -18,18 +18,6 @@ const SUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
 /// Имя asset'а с контрольными суммами Windows-установщика в релизе GitHub.
 #[cfg(target_os = "windows")]
 const SUMS_ASSET_NAME: &str = "SHA256SUMS-windows.txt";
-
-/// Tauri-команда: ручная проверка обновлений (кнопка в About). Делает
-/// HTTP-запрос к GitHub API, обновляет state, возвращает UpdateInfo
-/// если есть newer (and not dismissed).
-#[tauri::command]
-pub async fn check_updates_now(
-    history_db: tauri::State<'_, Arc<HistoryDB>>,
-) -> Result<Option<updater::UpdateInfo>, String> {
-    let db = history_db.inner().clone();
-    // force=true: ручная проверка идёт в обход ETag-кэша — всегда свежий релиз.
-    updater::check_for_update(&db, true).await.map_err(|e| e.to_string())
-}
 
 /// Tauri-команда: записать `version` в `dismissed_version`. Баннер
 /// для этой версии больше не появится, пока не выйдет ещё более новая.

@@ -840,11 +840,6 @@
         100% { left: 100%; }
       }
 
-      .about-actions {
-        margin-top: 1.25rem;
-        display: flex; justify-content: center;
-      }
-
       .export-dropdown {
         position: relative;
         flex: 1;
@@ -1185,43 +1180,6 @@
         color: #7aa2f7;
         font-weight: 500;
       }
-      .about-sub {
-        font-size: 0.8rem;
-        color: #565f89;
-        margin-top: 0.5rem;
-        line-height: 1.5;
-      }
-      .about-engines {
-        display: flex;
-        flex-wrap: wrap;
-        justify-content: center;
-        gap: 0.4rem;
-        margin-top: 1.2rem;
-      }
-      .about-engine-badge {
-        padding: 0.25rem 0.6rem;
-        background: rgba(122, 162, 247, 0.1);
-        border: 1px solid rgba(122, 162, 247, 0.2);
-        border-radius: 12px;
-        font-size: 0.7rem;
-        color: #7aa2f7;
-      }
-      .about-privacy {
-        font-size: 0.75rem;
-        color: #9ece6a;
-        margin-top: 1rem;
-      }
-      .about-tech {
-        font-size: 0.7rem;
-        color: #565f89;
-        font-family: monospace;
-      }
-      .about-link {
-        font-size: 0.7rem;
-        color: #7aa2f7;
-        margin-top: 0.3rem;
-        opacity: 0.7;
-      }
 
       /* === Модальный диалог === */
       .modal-overlay {
@@ -1467,15 +1425,15 @@
     <!-- Страница меню -->
     <div class="menu-page" id="menu-page">
       <h2 data-i18n="menu.title">Меню</h2>
-      <div class="menu-item" id="menu-settings">
+      <div class="menu-item" id="menu-settings" role="button" tabindex="0">
         <svg viewBox="0 0 24 24"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         <span data-i18n="menu.settings">Настройки</span>
       </div>
-      <div class="menu-item" id="menu-history">
+      <div class="menu-item" id="menu-history" role="button" tabindex="0">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
         <span data-i18n="menu.history">История</span>
       </div>
-      <div class="menu-item" id="menu-about">
+      <div class="menu-item" id="menu-about" role="button" tabindex="0">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
         <span data-i18n="menu.about">О приложении</span>
       </div>
@@ -1495,23 +1453,6 @@
         <div class="about-divider"></div>
         <div class="about-desc" data-i18n="about.desc">
           Голосовой ввод текста
-        </div>
-        <div class="about-sub">
-          <span data-i18n="about.sub1">Нажмите горячую клавишу — говорите —</span><br>
-          <span data-i18n="about.sub2">нажмите ещё раз — текст вставится в активное окно</span>
-        </div>
-        <div class="about-engines">
-          <div class="about-engine-badge">GigaAM v3</div>
-          <div class="about-engine-badge">Whisper</div>
-          <div class="about-engine-badge">Vosk</div>
-          <div class="about-engine-badge">Qwen3-ASR</div>
-        </div>
-        <div class="about-privacy" data-i18n="about.privacy">
-          Вся транскрибация — локально, без облака
-        </div>
-        <div class="about-actions">
-          <button class="save-btn" id="check-updates-btn"
-                  data-i18n="update.check_now_btn">Проверить обновления</button>
         </div>
       </div>
     </div>

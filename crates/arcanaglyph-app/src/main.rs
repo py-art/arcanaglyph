@@ -516,7 +516,6 @@ fn register_ipc_commands(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<
         commands::check_portal_grant_needed,
         commands::grant_portal_now,
         commands::get_app_version,
-        commands::check_updates_now,
         commands::dismiss_update,
         commands::open_release_notes,
         commands::apply_update,

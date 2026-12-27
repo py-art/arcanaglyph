@@ -180,20 +180,12 @@ fn update_info_from_body(body: &serde_json::Value, tag_name: &str) -> UpdateInfo
     }
 }
 
-/// Полный цикл проверки: GitHub fetch → state update → возврат
-/// `UpdateInfo` если есть newer и не dismissed. Используется и фоновым
-/// checker'ом (`force == false`), и manual-кнопкой «Проверить обновления»
-/// (`force == true`).
-///
-/// `force` пропускает ETag-кэш: ручная проверка всегда запрашивает полный
-/// 200 со свежим состоянием релиза вместо 304. Это лечит залипание на старом
-/// ETag, когда GitHub однажды отдал снимок без готового `.deb` (CI ещё заливал
-/// пакеты / залипший CDN edge) — иначе последующие 304 держали бы баннер
-/// молчащим, пока релиз давно установим.
-pub async fn check_for_update(db: &HistoryDB, force: bool) -> Result<Option<UpdateInfo>, ArcanaError> {
+/// Полный цикл фоновой проверки: GitHub fetch → state update → возврат
+/// `UpdateInfo` если есть newer и не dismissed. Используется фоновым
+/// checker'ом; UI показывает баннер только когда этот результат есть.
+pub async fn check_for_update(db: &HistoryDB) -> Result<Option<UpdateInfo>, ArcanaError> {
     let mut state = read_state(db);
-    let etag = if force { None } else { state.etag.as_deref() };
-    let fetch = fetch_latest_release(etag).await?;
+    let fetch = fetch_latest_release(state.etag.as_deref()).await?;
 
     state.last_check_at = Some(unix_now());
 

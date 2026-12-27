@@ -37,9 +37,6 @@
       },
       about: {
         desc: 'Голосовой ввод текста',
-        sub1: 'Нажмите горячую клавишу — говорите —',
-        sub2: 'нажмите ещё раз — текст вставится в активное окно',
-        privacy: 'Вся транскрибация — локально, без облака',
       },
       history: {
         title: 'История',
@@ -207,13 +204,9 @@
         btn_notes: 'Что нового',
         btn_restart: 'Перезапустить',
         applying_text: 'Установка идёт…',
-        check_now_btn: 'Проверить обновления',
         toast_terminal_started: 'Обновление установлено. Перезапустите ArcanaGlyph.',
         toast_apply_failed: 'Обновление не применено: {err}',
         toast_restart_failed: 'Не удалось перезапустить: {err}',
-        toast_available: 'Доступно обновление {v}, см. баннер внизу',
-        toast_up_to_date: 'Установлена последняя версия',
-        toast_check_failed: 'Проверка обновлений не удалась: {err}',
       },
     },
     en: {
@@ -246,9 +239,6 @@
       },
       about: {
         desc: 'Voice text input',
-        sub1: 'Press the hotkey — speak —',
-        sub2: 'press again — text is inserted into the active window',
-        privacy: 'All transcription runs locally, no cloud',
       },
       history: {
         title: 'History',
@@ -416,13 +406,9 @@
         btn_notes: "What's new",
         btn_restart: 'Restart',
         applying_text: 'Installing…',
-        check_now_btn: 'Check for updates',
         toast_terminal_started: 'Update installed. Restart ArcanaGlyph to finish.',
         toast_apply_failed: 'Update not applied: {err}',
         toast_restart_failed: 'Restart failed: {err}',
-        toast_available: 'Update {v} available, see the banner at the bottom',
-        toast_up_to_date: 'You are on the latest version',
-        toast_check_failed: 'Update check failed: {err}',
       },
     },
   };
