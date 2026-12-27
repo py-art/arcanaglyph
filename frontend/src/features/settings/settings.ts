@@ -29,6 +29,7 @@ import { refreshMicDevice } from './mic-device';
 import { loadSettings, setWidgetPositionPicker } from './load-config';
 import { getFormConfig, saveConfig } from './save-config';
 import { settingsState } from './state';
+import { isMacPlatform } from '../../shared/lib/platform';
 
 // Движки с отдельными preload-тумблерами (порядок = порядок строк в UI).
 const PRELOAD_ENGINES = [
@@ -295,6 +296,22 @@ function initWidgetPositionPicker(checkChanges: () => void): void {
   });
 }
 
+// macOS: показываем подсказку про раскладку и пресеты горячей клавиши записи.
+function initHotkeyPresets(checkChanges: () => void): void {
+  const mac = isMacPlatform();
+  const hint = document.getElementById('hk-mac-hint');
+  const presets = document.getElementById('hk-presets');
+  if (hint) hint.hidden = !mac;
+  if (presets) presets.hidden = !mac;
+  if (!mac || !presets) return;
+  presets.querySelectorAll<HTMLElement>('.hotkey-preset').forEach(btn => {
+    btn.addEventListener(EVENT_CLICK, () => {
+      setHotkeyValue('hk-trigger', btn.dataset.hotkey || '');
+      checkChanges();
+    });
+  });
+}
+
 // Переключение табов настроек.
 function initSettingsTabs(): void {
   document.querySelectorAll<HTMLElement>('.settings-tab').forEach(tab => {
@@ -423,6 +440,7 @@ export function mountSettings(): void {
   // === Hotkey composers ===
   initHotkeyComposer('hk-trigger', checkChanges);
   initHotkeyComposer('hk-pause', checkChanges);
+  initHotkeyPresets(checkChanges);
 
   initWaylandHints();
   initWidgetExtRow();

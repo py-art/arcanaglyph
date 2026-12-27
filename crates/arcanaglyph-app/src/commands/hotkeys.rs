@@ -5,6 +5,189 @@
 // не работает, на X11+GNOME mutter перехватывает event'ы — это единственный
 // надёжный путь. На Win/macOS — no-op.
 
+use std::sync::Mutex;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
+
+/// Распарсенные сочетания глобальных хоткеев приложения (trigger + опциональная
+/// пауза). `PartialEq` нужен, чтобы не дёргать перерегистрацию неизменных слотов.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HotkeyBindings {
+    pub trigger: Option<Shortcut>,
+    pub pause: Option<Shortcut>,
+}
+
+/// Managed Tauri state с действующими сочетаниями: `handle_global_shortcut`
+/// читает его на каждом событии, а `save_config` заменяет после успешной
+/// перерегистрации в tauri-plugin-global-shortcut.
+pub struct HotkeyState(Mutex<HotkeyBindings>);
+
+impl HotkeyState {
+    /// Создаёт состояние из начальных сочетаний (на старте — из конфига).
+    pub fn new(bindings: HotkeyBindings) -> Self {
+        Self(Mutex::new(bindings))
+    }
+
+    /// Текущие действующие сочетания (копия — `Shortcut` реализует `Copy`).
+    pub fn snapshot(&self) -> HotkeyBindings {
+        // Отравленный мьютекс не должен ронять обработчик хоткея: данные — пара
+        // Copy-значений, поэтому берём внутреннее состояние как есть.
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Заменяет действующие сочетания после перерегистрации.
+    pub fn replace(&self, bindings: HotkeyBindings) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = bindings;
+    }
+}
+
+/// Нестрогий разбор хоткеев из конфига (старт приложения): невалидная строка
+/// даёт `None` (ошибку регистрации залогирует `register_one_hotkey`), пустой
+/// `hotkey_pause` — пауза не назначена. Сравнение строк с Display плагина не
+/// работает (канонизация регистра и имени клавиши: "Control+`" → "control+Backquote"),
+/// поэтому сравниваем распарсенные `Shortcut` (mods + key).
+pub fn parse_shortcuts(hotkey: &str, hotkey_pause: &str) -> HotkeyBindings {
+    HotkeyBindings {
+        trigger: hotkey.parse().ok(),
+        pause: if hotkey_pause.is_empty() {
+            None
+        } else {
+            hotkey_pause.parse().ok()
+        },
+    }
+}
+
+/// Строгий разбор хоткеев для сохранения настроек: невалидная строка или
+/// пустая основная клавиша — понятная русская ошибка для UI (конфиг с ней не
+/// сохраняется). Пустой `hotkey_pause` допустим (пауза не назначена).
+/// Совпадающие trigger и pause отвергаются: одно сочетание не может значить
+/// два действия. Чистая функция — тестируется без tauri.
+pub fn parse_shortcuts_strict(hotkey: &str, hotkey_pause: &str) -> Result<HotkeyBindings, String> {
+    if hotkey.is_empty() {
+        return Err("Не задана основная горячая клавиша".to_string());
+    }
+    let trigger: Shortcut = hotkey
+        .parse()
+        .map_err(|e| format!("Невалидная основная горячая клавиша '{}': {}", hotkey, e))?;
+    let pause = if hotkey_pause.is_empty() {
+        None
+    } else {
+        Some(
+            hotkey_pause
+                .parse::<Shortcut>()
+                .map_err(|e| format!("Невалидная горячая клавиша паузы '{}': {}", hotkey_pause, e))?,
+        )
+    };
+    if pause == Some(trigger) {
+        return Err("Горячая клавиша паузы совпадает с основной горячей клавишей".to_string());
+    }
+    Ok(HotkeyBindings {
+        trigger: Some(trigger),
+        pause,
+    })
+}
+
+/// Фатальна ли ошибка регистрации в плагине глобальных клавиш. На не-Linux
+/// плагин — единственный источник событий хоткея, ошибку нужно вернуть в UI.
+/// На Linux Wayland плагин событий не получает вовсе (GNOME-хоткеи идут через
+/// gsettings / `register_gnome_hotkeys`), поэтому там ошибка не фатальна.
+fn plugin_hotkey_error_is_fatal() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        !arcanaglyph_core::input::is_wayland()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+/// Применяет смену глобальных хоткеев к tauri-plugin-global-shortcut: снимает
+/// только изменившиеся старые сочетания и регистрирует только изменившиеся
+/// новые (неизменный слот не дёргаем). Возвращает `Err` с понятным русским
+/// текстом, если новое сочетание не удалось зарегистрировать (занято другим
+/// приложением или системой); перед возвратом ошибки старые сочетания
+/// восстанавливаются. На Linux Wayland ошибка не фатальна — только лог.
+pub fn apply_plugin_hotkeys(app: &tauri::AppHandle, old: HotkeyBindings, new: HotkeyBindings) -> Result<(), String> {
+    let trigger_changed = old.trigger != new.trigger;
+    let pause_changed = old.pause != new.pause;
+    if !trigger_changed && !pause_changed {
+        return Ok(());
+    }
+    let gs = app.global_shortcut();
+
+    // Сначала снимаем изменившиеся старые слоты.
+    if trigger_changed
+        && let Some(s) = old.trigger
+        && let Err(e) = gs.unregister(s)
+    {
+        tracing::warn!("Не удалось снять старую горячую клавишу {}: {}", s, e);
+    }
+    if pause_changed
+        && let Some(s) = old.pause
+        && let Err(e) = gs.unregister(s)
+    {
+        tracing::warn!("Не удалось снять старую горячую клавишу паузы {}: {}", s, e);
+    }
+
+    // Регистрируем изменившиеся новые слоты; при ошибке запоминаем первое.
+    let mut failure: Option<(Shortcut, String)> = None;
+    if trigger_changed
+        && let Some(s) = new.trigger
+        && let Err(e) = gs.register(s)
+    {
+        failure = Some((s, e.to_string()));
+    }
+    if failure.is_none()
+        && pause_changed
+        && let Some(s) = new.pause
+        && let Err(e) = gs.register(s)
+    {
+        failure = Some((s, e.to_string()));
+    }
+
+    let Some((bad, detail)) = failure else {
+        tracing::info!(
+            "Глобальные хоткеи обновлены: trigger={:?}, pause={:?}",
+            new.trigger,
+            new.pause
+        );
+        return Ok(());
+    };
+
+    let msg = format!(
+        "Не удалось назначить горячую клавишу '{}': она занята другим приложением или системой ({})",
+        bad, detail
+    );
+    if !plugin_hotkey_error_is_fatal() {
+        // Wayland: GNOME-хоткеи регистрируются отдельно (gsettings), plugin не
+        // источник событий — не откатываем и не ломаем сохранение настроек.
+        tracing::warn!("{} (Wayland: не фатально, GNOME-хоткеи идут через gsettings)", msg);
+        return Ok(());
+    }
+
+    // Откат: снимаем то, что успели зарегистрировать из нового, и возвращаем старые.
+    if trigger_changed && let Some(s) = new.trigger {
+        let _ = gs.unregister(s);
+    }
+    if pause_changed && let Some(s) = new.pause {
+        let _ = gs.unregister(s);
+    }
+    if trigger_changed
+        && let Some(s) = old.trigger
+        && let Err(e) = gs.register(s)
+    {
+        tracing::error!("Не удалось восстановить старую горячую клавишу {}: {}", s, e);
+    }
+    if pause_changed
+        && let Some(s) = old.pause
+        && let Err(e) = gs.register(s)
+    {
+        tracing::error!("Не удалось восстановить старую горячую клавишу паузы {}: {}", s, e);
+    }
+    tracing::warn!("{}", msg);
+    Err(msg)
+}
+
 /// Конвертация формата хоткея из Tauri ("Super+Alt+Control+Space") в gsettings ("<Super><Alt><Control>space")
 #[cfg(target_os = "linux")]
 pub(crate) fn tauri_hotkey_to_gsettings(hotkey: &str) -> String {
@@ -644,5 +827,75 @@ mod tests {
             builtin_conflict_name("<Control>grave", "<Control>grave").as_deref(),
             Some("???")
         );
+    }
+}
+
+/// Тесты разбора/сравнения хоткеев и managed state (без Tauri-рантайма).
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+
+    #[test]
+    fn parse_shortcuts_empty_pause_is_none() {
+        let bindings = parse_shortcuts("Control+`", "");
+        assert!(bindings.pause.is_none());
+        assert!(bindings.trigger.is_some());
+    }
+
+    #[test]
+    fn parse_shortcuts_parses_trigger_and_pause() {
+        let bindings = parse_shortcuts("Control+`", "Alt+Space");
+        assert!(bindings.trigger.is_some());
+        assert!(bindings.pause.is_some());
+        // Сравнение распарсенных Shortcut'ов: эквивалентная запись с другим регистром
+        // модификатора даёт то же сочетание (строки Display при этом различаются).
+        let same = parse_shortcuts("control+`", "");
+        assert_eq!(bindings.trigger, same.trigger);
+    }
+
+    #[test]
+    fn parse_shortcuts_strict_accepts_valid_and_empty_pause() {
+        let bindings = parse_shortcuts_strict("Control+`", "").expect("валидная пара");
+        assert!(bindings.trigger.is_some());
+        assert!(bindings.pause.is_none());
+
+        let with_pause = parse_shortcuts_strict("Control+`", "Alt+Space").expect("валидная пара с паузой");
+        assert!(with_pause.trigger.is_some());
+        assert!(with_pause.pause.is_some());
+        // Наличие паузы не влияет на распарсенный trigger.
+        assert_eq!(with_pause.trigger, bindings.trigger);
+    }
+
+    #[test]
+    fn parse_shortcuts_strict_rejects_empty_trigger() {
+        let err = parse_shortcuts_strict("", "Alt+Space").unwrap_err();
+        assert!(err.contains("Не задана основная горячая клавиша"), "err: {err}");
+    }
+
+    #[test]
+    fn parse_shortcuts_strict_rejects_invalid_trigger_and_pause() {
+        let err = parse_shortcuts_strict("не-хоткей", "").unwrap_err();
+        assert!(err.contains("Невалидная основная горячая клавиша"), "err: {err}");
+
+        let err = parse_shortcuts_strict("Control+`", "не-хоткей").unwrap_err();
+        assert!(err.contains("Невалидная горячая клавиша паузы"), "err: {err}");
+    }
+
+    #[test]
+    fn parse_shortcuts_strict_rejects_equal_trigger_and_pause() {
+        let err = parse_shortcuts_strict("Control+`", "Control+`").unwrap_err();
+        assert!(err.contains("совпадает с основной"), "err: {err}");
+    }
+
+    #[test]
+    fn hotkey_state_snapshot_and_replace() {
+        let old = parse_shortcuts("Control+`", "");
+        let state = HotkeyState::new(old);
+        assert_eq!(state.snapshot(), old);
+
+        let new = parse_shortcuts("Alt+Space", "Control+`");
+        state.replace(new);
+        assert_eq!(state.snapshot(), new);
+        assert_ne!(state.snapshot(), old);
     }
 }

@@ -330,53 +330,35 @@ pub(crate) fn load_startup_config() -> (CoreConfig, Option<(String, String)>) {
     (config, engine_fallback)
 }
 
-/// Парсит строки-хоткеи из конфига в `Shortcut` для сравнения в handler'е. ВАЖНО:
-/// сравнивать строки нельзя — Display плагина канонизирует регистр и имя клавиши
-/// ("Control+`" → "control+Backquote"), поэтому raw-конфиг никогда не совпал бы с
-/// Display пришедшего события. Сравнение распарсенных `Shortcut`'ов (mods+key) — это и
-/// рекомендованный плагином паттерн, и ЕДИНСТВЕННЫЙ рабочий путь на Windows (там нет
-/// GNOME-gsettings fallback'а, плагин — единственный источник событий). Пустой
-/// `hotkey_pause` → пауза не назначена (`None`).
-fn parse_shortcuts(
-    hotkey: &str,
-    hotkey_pause: &str,
-) -> (
-    Arc<Option<tauri_plugin_global_shortcut::Shortcut>>,
-    Arc<Option<tauri_plugin_global_shortcut::Shortcut>>,
-) {
-    let trigger_shortcut = Arc::new(hotkey.parse().ok());
-    let pause_shortcut = Arc::new(if hotkey_pause.is_empty() {
-        None
-    } else {
-        hotkey_pause.parse().ok()
-    });
-    (trigger_shortcut, pause_shortcut)
-}
-
 /// Обработчик глобального хоткея (плагин `tauri-plugin-global-shortcut`): на `Pressed`
-/// сравнивает пришедший `shortcut` с распарсенными паузой/триггером и дёргает engine.
-/// Вынесен из инлайн-замыкания `main` ради снижения сложности; вызывается из замыкания,
-/// которое держит `Arc`-клоны шорткатов.
+/// сравнивает пришедший `shortcut` с действующими сочетаниями из managed-state
+/// (`HotkeyState`) и дёргает engine. Состояние читается на КАЖДОМ событии, а не
+/// захватывается на старте: `save_config` перерегистрирует plugin и заменяет его.
+/// Сравление распарсенных `Shortcut`'ов (mods+key) — рекомендованный плагином путь:
+/// Display канонизирует строки ("Control+`" → "control+Backquote"), поэтому сырой
+/// конфиг со строкой события никогда не совпал бы.
 fn handle_global_shortcut(
     app: &tauri::AppHandle,
     shortcut: &tauri_plugin_global_shortcut::Shortcut,
     event: tauri_plugin_global_shortcut::ShortcutEvent,
-    trigger_shortcut: &Option<tauri_plugin_global_shortcut::Shortcut>,
-    pause_shortcut: &Option<tauri_plugin_global_shortcut::Shortcut>,
 ) {
     if event.state() != ShortcutState::Pressed {
         return;
     }
+    let Some(hotkey_state) = app.try_state::<commands::hotkeys::HotkeyState>() else {
+        return;
+    };
+    let bindings = hotkey_state.snapshot();
     let Some(engine_state) = app.try_state::<EngineState>() else {
         return;
     };
-    if pause_shortcut.as_ref() == Some(shortcut) {
+    if bindings.pause.as_ref() == Some(shortcut) {
         // Пауза без готового движка — no-op (подсказку не показываем).
         if let Some(engine) = engine_state.get() {
             tracing::info!(source = "tauri-shortcut", "Горячая клавиша паузы: {shortcut}");
             engine.pause();
         }
-    } else if trigger_shortcut.as_ref() == Some(shortcut) {
+    } else if bindings.trigger.as_ref() == Some(shortcut) {
         if let Some(engine) = engine_state.get() {
             tracing::info!(source = "tauri-shortcut", "Горячая клавиша триггера: {shortcut}");
             engine.trigger();
@@ -439,10 +421,7 @@ fn main() {
     // Конфиг + авто-fallback STT-движка на старте (единый toast в UI при fallback'е).
     let (config, engine_fallback) = load_startup_config();
 
-    let (trigger_shortcut, pause_shortcut) = parse_shortcuts(&config.hotkey, &config.hotkey_pause);
-
-    let run_result =
-        build_tauri_app(trigger_shortcut, pause_shortcut, config, engine_fallback).run(tauri::generate_context!());
+    let run_result = build_tauri_app(config, engine_fallback).run(tauri::generate_context!());
     // Штатный выход из event-loop (трей «Выход», апдейтер): флашим лог перед концом
     // процесса. При ошибке запуска — логируем её (panic-hook бы тоже поймал, но так
     // причина попадёт в файл до флаша).
@@ -455,13 +434,12 @@ fn main() {
 /// Собирает Tauri-приложение: плагины (single-instance, dialog, global-shortcut
 /// с обработчиком), setup-стадию, IPC-команды и оконный обработчик. Вынесено из
 /// `main`, чтобы точка входа читалась как последовательность этапов запуска.
-fn build_tauri_app(
-    trigger_shortcut: Arc<Option<tauri_plugin_global_shortcut::Shortcut>>,
-    pause_shortcut: Arc<Option<tauri_plugin_global_shortcut::Shortcut>>,
-    config: CoreConfig,
-    engine_fallback: Option<(String, String)>,
-) -> tauri::Builder<tauri::Wry> {
+fn build_tauri_app(config: CoreConfig, engine_fallback: Option<(String, String)>) -> tauri::Builder<tauri::Wry> {
+    // Начальные сочетания из конфига кладём в managed state до setup: handler
+    // читает их на каждом событии, а save_config обновляет после перерегистрации.
+    let initial_bindings = commands::hotkeys::parse_shortcuts(&config.hotkey, &config.hotkey_pause);
     let builder = tauri::Builder::default()
+        .manage(commands::hotkeys::HotkeyState::new(initial_bindings))
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // Второй экземпляр — показываем окно первого
             tray::show_window(app);
@@ -469,12 +447,8 @@ fn build_tauri_app(
         .plugin(tauri_plugin_dialog::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler({
-                    let trigger_shortcut = Arc::clone(&trigger_shortcut);
-                    let pause_shortcut = Arc::clone(&pause_shortcut);
-                    move |app, shortcut, event| {
-                        handle_global_shortcut(app, shortcut, event, &trigger_shortcut, &pause_shortcut);
-                    }
+                .with_handler(|app, shortcut, event| {
+                    handle_global_shortcut(app, shortcut, event);
                 })
                 .build(),
         )
@@ -529,6 +503,8 @@ fn register_ipc_commands(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<
         commands::request_logout,
         commands::check_hotkey_conflict,
         commands::register_gnome_hotkeys,
+        setup::get_macos_permissions,
+        setup::open_macos_permission_settings,
         commands::hide_window,
         commands::load_config,
         commands::save_config,
@@ -613,7 +589,7 @@ mod tests {
         // Наша ветка is_empty: пустой hotkey_pause → пауза не назначена (None),
         // независимо от того, как плагин распарсил trigger. Триггер здесь не проверяем —
         // FromStr на Shortcut принадлежит плагину, а не нашей логике.
-        let (_trigger, pause) = parse_shortcuts("Control+grave", "");
-        assert!(pause.is_none());
+        let bindings = crate::commands::hotkeys::parse_shortcuts("Control+grave", "");
+        assert!(bindings.pause.is_none());
     }
 }

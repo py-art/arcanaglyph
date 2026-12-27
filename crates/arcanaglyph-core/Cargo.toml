@@ -2,7 +2,7 @@
 
 [package]
 name = "arcanaglyph-core"
-version = "1.11.1"
+version = "1.12.0"
 edition = "2024"
 
 [lib]
@@ -84,4 +84,9 @@ arboard = { version = "3", default-features = false }
 # На Windows arboard используется для вставки текста через буфер обмена + Ctrl+V
 # (надёжнее посимвольного enigo.text(), который в Notepad искажает быстрый поток).
 [target.'cfg(target_os = "windows")'.dependencies]
+arboard = { version = "3", default-features = false }
+
+# На macOS arboard используется для вставки текста через буфер обмена + ⌘V
+# (единое поведение со всеми ОС; посимвольный enigo.text() убран как основной способ).
+[target.'cfg(target_os = "macos")'.dependencies]
 arboard = { version = "3", default-features = false }

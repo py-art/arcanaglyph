@@ -137,6 +137,49 @@ describe('history/render', () => {
       expect(opts.historyList.querySelector('.hist-retranscribe-btn')).toBeNull();
     });
 
+    it('недоступные/нескачанные модели помечаются disabled с подписью', () => {
+      const opts = buildOpts([
+        {
+          recording: { id: 1, timestamp: 1_700_000_000, duration_secs: 5 },
+          transcriptions: [],
+          audio_exists: true,
+        },
+      ]);
+      renderHistoryEntries({
+        ...opts,
+        modelAvailability: {
+          compiled: ['gigaam'],
+          models: [{ transcriber_type: 'gigaam', installed: true }],
+        },
+      });
+      const notBuilt = opts.historyList.querySelector('.custom-select-option[data-type="vosk"]')!;
+      expect(notBuilt.classList.contains('option--disabled')).toBe(true);
+      expect(notBuilt.getAttribute('data-disabled-label')).toContain('settings.engine_unavailable');
+      const noModel = opts.historyList.querySelector('.custom-select-option[data-type="gigaam"]')!;
+      expect(noModel.classList.contains('option--disabled')).toBe(false);
+    });
+
+    it('недоступная модель несобранного движка помечается причиной «не собрано»', () => {
+      const opts = buildOpts([
+        {
+          recording: { id: 1, timestamp: 1_700_000_000, duration_secs: 5 },
+          transcriptions: [],
+          audio_exists: true,
+        },
+      ]);
+      renderHistoryEntries({
+        ...opts,
+        modelAvailability: {
+          compiled: ['gigaam'],
+          models: [{ transcriber_type: 'gigaam', installed: false }],
+        },
+      });
+      const vosk = opts.historyList.querySelector('.custom-select-option[data-type="vosk"]')!;
+      expect(vosk.getAttribute('data-disabled-label')).toContain('settings.engine_unavailable');
+      const gigaam = opts.historyList.querySelector('.custom-select-option[data-type="gigaam"]')!;
+      expect(gigaam.getAttribute('data-disabled-label')).toContain('settings.model_not_installed');
+    });
+
     it('переключение модели в дропдауне перерисовывает контент', () => {
       const opts = buildOpts([
         {

@@ -362,6 +362,88 @@
       .model-rec__dismiss:hover:not(:disabled) { color: #c0caf5; border-color: #565f89; }
       .model-rec__dismiss:disabled { opacity: 0.6; cursor: default; }
 
+      /* === Разрешения macOS и подсказка о хоткее (компактные баннеры) === */
+      .macos-perm-banner,
+      .hotkey-hint {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 0.35rem;
+        width: 90%;
+        max-width: 340px;
+        margin: 0.2rem 0 0.6rem;
+        padding: 0.55rem 0.75rem;
+        background: rgba(224, 175, 104, 0.08);
+        border: 1px solid rgba(224, 175, 104, 0.4);
+        border-radius: 8px;
+        text-align: center;
+      }
+      .macos-perm-banner__text,
+      .hotkey-hint__text {
+        font-size: 0.75rem;
+        line-height: 1.35;
+        color: #e0af68;
+        word-wrap: break-word;
+      }
+      .macos-perm-banner__actions,
+      .hotkey-hint__actions {
+        display: flex;
+        gap: 0.5rem;
+        flex-wrap: wrap;
+        justify-content: center;
+      }
+      .macos-perm-banner__btn,
+      .hotkey-hint__btn,
+      .macos-perm-block__btn,
+      .hotkey-preset {
+        padding: 0.32rem 0.7rem;
+        background: transparent;
+        color: #e0af68;
+        border: 1px solid rgba(224, 175, 104, 0.5);
+        border-radius: 6px;
+        font-size: 0.75rem;
+        cursor: pointer;
+        transition: background 0.15s, border-color 0.15s;
+      }
+      .macos-perm-banner__btn:hover,
+      .hotkey-hint__btn:hover,
+      .macos-perm-block__btn:hover,
+      .hotkey-preset:hover {
+        background: rgba(224, 175, 104, 0.14);
+        border-color: #e0af68;
+      }
+      .macos-perm-banner__btn:disabled { opacity: 0.6; cursor: default; }
+      .macos-perm-block {
+        margin: 0.8rem 0;
+        padding: 0.6rem 0.8rem;
+        background: #1f2335;
+        border: 1px solid #292e42;
+        border-radius: 8px;
+      }
+      .macos-perm-row {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        padding: 0.35rem 0;
+        font-size: 0.8rem;
+        color: #c0caf5;
+      }
+      .macos-perm-row > span:first-child { flex: 1; }
+      .macos-perm-status { font-size: 0.75rem; white-space: nowrap; }
+      .macos-perm-status--ok { color: #9ece6a; }
+      .macos-perm-status--bad { color: #f7768e; }
+      .hotkey-presets {
+        display: flex;
+        align-items: center;
+        gap: 0.4rem;
+        flex-wrap: wrap;
+        margin: 0.4rem 0 0.8rem;
+        font-size: 0.78rem;
+        color: #565f89;
+      }
+      .hotkey-preset { color: #7aa2f7; border-color: #292e42; background: #1f2335; }
+      .hotkey-preset:hover { border-color: #7aa2f7; background: rgba(122, 162, 247, 0.1); }
+
       /* === Ошибка === */
       #result.error {
         border-color: #f7768e;
@@ -1394,6 +1476,24 @@
       </div>
     </div>
 
+    <!-- Разрешения macOS: показываем только пока не выданы нужные доступы -->
+    <div class="macos-perm-banner" id="macos-perm-banner" hidden>
+      <div class="macos-perm-banner__text" id="macos-perm-banner-text"></div>
+      <div class="macos-perm-banner__actions">
+        <button class="macos-perm-banner__btn" id="macos-perm-banner-open" data-i18n="settings.macos_perm_open">Открыть настройки</button>
+        <button class="macos-perm-banner__btn" id="macos-perm-banner-recheck" data-i18n="settings.macos_perm_recheck">Проверить снова</button>
+      </div>
+    </div>
+
+    <!-- Подсказка о хоткее на macOS при первом запуске -->
+    <div class="hotkey-hint" id="hotkey-hint" hidden>
+      <div class="hotkey-hint__text" id="hotkey-hint-text"></div>
+      <div class="hotkey-hint__actions">
+        <button class="hotkey-hint__btn" id="hotkey-hint-change" data-i18n="hotkey.change">Изменить</button>
+        <button class="hotkey-hint__btn" id="hotkey-hint-ok" data-i18n="hotkey.ok">Понятно</button>
+      </div>
+    </div>
+
     <!-- Результат (сразу под статусом) -->
     <div class="result-wrap" id="result-wrap">
       <div id="result"></div>
@@ -1527,6 +1627,29 @@
           </div>
         </div>
 
+        <!-- macOS: статусы разрешений (Accessibility, Input Monitoring, микрофон).
+             Скрыт на других ОС (get_macos_permissions → null). -->
+        <div class="macos-perm-block" id="s-macos-permissions" hidden>
+          <div class="models-section-title" data-i18n="settings.macos_permissions_title">Разрешения macOS</div>
+          <div class="macos-perm-row">
+            <span data-i18n="settings.macos_perm_accessibility">Доступность (вставка текста)</span>
+            <span class="macos-perm-status" id="macos-perm-acc-status"></span>
+            <button class="macos-perm-block__btn" id="macos-perm-open-acc" data-i18n="settings.macos_perm_open">Открыть настройки</button>
+          </div>
+          <div class="macos-perm-row">
+            <span data-i18n="settings.macos_perm_input_monitoring">Мониторинг ввода (горячие клавиши)</span>
+            <span class="macos-perm-status" id="macos-perm-im-status"></span>
+            <button class="macos-perm-block__btn" id="macos-perm-open-im" data-i18n="settings.macos_perm_open">Открыть настройки</button>
+          </div>
+          <div class="macos-perm-row">
+            <span data-i18n="settings.macos_perm_microphone">Микрофон (запись)</span>
+            <button class="macos-perm-block__btn" id="macos-perm-open-mic" data-i18n="settings.macos_perm_open">Открыть настройки</button>
+          </div>
+          <div class="macos-perm-row">
+            <button class="macos-perm-block__btn" id="macos-perm-settings-recheck" data-i18n="settings.macos_perm_recheck">Проверить снова</button>
+          </div>
+        </div>
+
         <div class="setting-group">
           <label data-i18n="settings.transcriber">Движок транскрибации</label>
           <div class="custom-select" id="s-transcriber" data-value="gigaam-v4-rnnt">
@@ -1586,7 +1709,7 @@
         </div>
 
         <div class="setting-group">
-          <label data-i18n="settings.max_record">Таймаут записи (секунды)</label>
+          <label data-i18n="settings.max_record">Таймаут тишины (секунды)</label>
           <div class="number-input-wrap">
             <input type="number" id="s-max-record" min="5" max="120" />
             <div class="number-input-arrows">
@@ -1594,6 +1717,7 @@
               <div class="arrow-down"></div>
             </div>
           </div>
+          <small class="position-picker-hint" data-i18n="settings.max_record_hint">Останавливает запись, если звук не поступает указанное время. Длительность записи не ограничивается.</small>
         </div>
 
         <div class="setting-row">
@@ -1709,6 +1833,14 @@
       <!-- Таб: Модели -->
       <!-- Таб: Горячие клавиши -->
       <div class="settings-tab-content" id="tab-hotkeys">
+        <small class="position-picker-hint" id="hk-mac-hint" data-i18n="settings.hotkey_mac_hint" hidden>На Mac клавиша с ` и Ё расположена по-разному на разных раскладках. Выберите пресет или запишите своё сочетание.</small>
+        <div class="hotkey-presets" id="hk-presets" hidden>
+          <span data-i18n="settings.hotkey_presets">Пресеты:</span>
+          <button type="button" class="hotkey-preset" data-hotkey="Control+`">⌃`</button>
+          <button type="button" class="hotkey-preset" data-hotkey="Alt+Space">⌥Space</button>
+          <button type="button" class="hotkey-preset" data-hotkey="Control+Alt+Space">⌃⌥Space</button>
+          <button type="button" class="hotkey-preset" data-hotkey="F13">F13</button>
+        </div>
         <div class="setting-group">
           <label data-i18n="settings.hotkey_trigger">Запись (старт/стоп)</label>
           <div class="hotkey-composer" id="hk-trigger">

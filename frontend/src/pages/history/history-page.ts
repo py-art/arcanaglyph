@@ -11,7 +11,8 @@ import { showConfirm } from '../../shared/ui/confirm';
 import { initCustomSelects, setCustomSelectValue } from '../../shared/ui/custom-select';
 import { showPage, subscribePage } from '../../features/page-navigation/page-navigation';
 import { mountHistoryExport } from '../../features/history-export/history-export';
-import { renderHistoryEntries, stopCurrentPlayer } from './render';
+import { getCompiledEngines, getModels } from '../../entities/model/api';
+import { renderHistoryEntries, stopCurrentPlayer, type HistoryModelAvailability } from './render';
 
 const HIST_PER_PAGE = 10;
 
@@ -122,13 +123,27 @@ export function mountHistoryPage(): void {
   if (!historyPageEl || !historyList || !historyEmpty || !histPagination
       || !histPrev || !histNext || !histPageInfo || !hPeriod) return;
 
+  async function loadModelAvailability(): Promise<HistoryModelAvailability | undefined> {
+    try {
+      const [compiled, models] = await Promise.all([getCompiledEngines(), getModels()]);
+      return { compiled, models };
+    } catch (err) {
+      // Старая сборка/сбой списка моделей — не блокируем историю: все опции активны.
+      console.warn('history: model availability failed:', err);
+      return undefined;
+    }
+  }
+
   async function loadHistory(): Promise<void> {
     const sinceSecs = parseInt((hPeriod as HTMLElement).dataset.value || '0');
-    const result = await invoke<{ entries: any[]; total: number }>('get_history', {
-      sinceSecs,
-      limit: HIST_PER_PAGE,
-      offset: histPage * HIST_PER_PAGE,
-    });
+    const [result, modelAvailability] = await Promise.all([
+      invoke<{ entries: any[]; total: number }>('get_history', {
+        sinceSecs,
+        limit: HIST_PER_PAGE,
+        offset: histPage * HIST_PER_PAGE,
+      }),
+      loadModelAvailability(),
+    ]);
     renderHistoryEntries({
       entries: result.entries,
       total: result.total,
@@ -141,6 +156,7 @@ export function mountHistoryPage(): void {
       perPage: HIST_PER_PAGE,
       currentPage: histPage,
       onReload: loadHistory,
+      modelAvailability,
     });
   }
 

@@ -4,9 +4,10 @@
 // «выбор модели», текстом транскрибации (или кнопкой «Распознать»),
 // действиями (play/copy/delete). Web Audio API для воспроизведения.
 
-import { invoke } from '../../shared/lib/tauri';
+import { invoke, errorMessage } from '../../shared/lib/tauri';
 import { i18n } from '../../shared/lib/i18n';
 import { initCustomSelects } from '../../shared/ui/custom-select';
+import { showToast } from '../../shared/ui/toast';
 
 // Повторяющиеся DOM-тег и событие при сборке карточек.
 const TAG_DIV = 'div';
@@ -35,6 +36,12 @@ interface HistoryEntry {
   audio_exists: boolean;
 }
 
+/** Доступность движков/моделей для выбора в истории (из get_compiled_engines + get_models). */
+export interface HistoryModelAvailability {
+  compiled: string[];
+  models: Array<{ transcriber_type: string; installed?: boolean }>;
+}
+
 interface RenderOptions {
   entries: HistoryEntry[];
   total: number;
@@ -47,6 +54,8 @@ interface RenderOptions {
   perPage: number;
   currentPage: number;
   onReload: () => Promise<void>;
+  /** Если передан — недоступные/нескачанные модели помечаются disabled с подписью. */
+  modelAvailability?: HistoryModelAvailability;
 }
 
 function fmtDate(ts: number): string {
@@ -79,11 +88,38 @@ const MODEL_TYPES = [
 ];
 
 // Одна опция dropdown'а «выбор модели» для записи
-interface ModelOption { label: string; text: string | null; type: string; hasText: boolean; isOriginal?: boolean }
+interface ModelOption {
+  label: string;
+  text: string | null;
+  type: string;
+  hasText: boolean;
+  isOriginal?: boolean;
+  disabled?: boolean;
+  disabledLabel?: string;
+}
+
+/** Причина недоступности модели для повторного распознавания: движок не собран,
+ *  модель не скачана или всё доступно. Без availability возвращает null. */
+function modelUnavailableLabel(
+  type: string,
+  availability?: HistoryModelAvailability,
+): string | null {
+  if (!availability) return null;
+  if (!availability.compiled.includes(type)) {
+    return i18n.t('settings.engine_unavailable');
+  }
+  const installed = availability.models.some(
+    m => m.transcriber_type === type && m.installed === true,
+  );
+  return installed ? null : i18n.t('settings.model_not_installed');
+}
 
 // Собираем модели: существующие транскрибации + по одной "нераспознано" для
 // каждого типа, которого ещё нет. Оригинал — самая ранняя (последняя в DESC-массиве).
-function buildModelOptions(trans: HistoryEntry['transcriptions']): ModelOption[] {
+function buildModelOptions(
+  trans: HistoryEntry['transcriptions'],
+  availability?: HistoryModelAvailability,
+): ModelOption[] {
   const firstTrans = trans.length > 0 ? trans[trans.length - 1] : null;
   const originalModel = firstTrans ? firstTrans.model_name : null;
   const modelOptions: ModelOption[] = [];
@@ -100,11 +136,14 @@ function buildModelOptions(trans: HistoryEntry['transcriptions']): ModelOption[]
   }
   for (const m of MODEL_TYPES) {
     if (!seenTypes.has(m.type)) {
+      const reason = modelUnavailableLabel(m.type, availability);
       modelOptions.push({
         label: m.label + ' ' + i18n.t('history.not_recognized'),
         text: null,
         type: m.type,
         hasText: false,
+        disabled: !!reason,
+        disabledLabel: reason ?? undefined,
       });
     }
   }
@@ -123,7 +162,7 @@ async function doRetranscribe(e: Event, onReload: () => Promise<void>): Promise<
     await invoke('retranscribe', { recordingId: rid, transcriberType: ttype });
     await onReload();
   } catch (err) {
-    alert(i18n.t('toast.error') + ': ' + err);
+    showToast(i18n.t('toast.error') + ': ' + errorMessage(err), 'error', 5000);
     btn.textContent = i18n.t(I18N_RECOGNIZE_BTN);
     btn.dataset.i18n = I18N_RECOGNIZE_BTN;
     btn.disabled = false;
@@ -192,7 +231,7 @@ function buildModelSelect(
       <div class="custom-select-trigger${defaultModel === originalModel ? ' original' : ''}">${defaultModel}${defaultModel === originalModel ? ' ★' : ''}</div>
       <div class="custom-select-options">
         ${modelOptions.map(m =>
-          `<div class="custom-select-option${m.label === defaultModel ? ' selected' : ''}" data-value="${m.label}" data-type="${m.type}" data-has-text="${m.hasText}">${m.label}${m.isOriginal ? ' ★' : ''}</div>`,
+          `<div class="custom-select-option${m.label === defaultModel ? ' selected' : ''}${m.disabled ? ' option--disabled' : ''}" data-value="${m.label}" data-type="${m.type}" data-has-text="${m.hasText}"${m.disabled && m.disabledLabel ? ` data-disabled-label="(${m.disabledLabel})"` : ''}>${m.label}${m.isOriginal ? ' ★' : ''}</div>`,
         ).join('')}
       </div>
     `;
@@ -200,14 +239,23 @@ function buildModelSelect(
 }
 
 // Сборка одной карточки записи + привязка всех обработчиков (dropdown/copy/delete/play).
-function renderEntryCard(entry: HistoryEntry, onReload: () => Promise<void>): HTMLElement {
+function renderEntryCard(
+  entry: HistoryEntry,
+  onReload: () => Promise<void>,
+  availability?: HistoryModelAvailability,
+): HTMLElement {
   const r = entry.recording;
   const trans = entry.transcriptions;
   // Самая ранняя транскрибация — последняя в массиве (DESC порядок)
   const firstTrans = trans.length > 0 ? trans[trans.length - 1] : null;
-  const defaultModel = firstTrans ? firstTrans.model_name : MODEL_TYPES[0].label;
   const originalModel = firstTrans ? firstTrans.model_name : null;
-  const modelOptions = buildModelOptions(trans);
+  const modelOptions = buildModelOptions(trans, availability);
+  const defaultOption = firstTrans
+    ? modelOptions.find(m => m.label === firstTrans.model_name)
+    : modelOptions.find(m => !m.disabled);
+  const defaultModel = firstTrans
+    ? firstTrans.model_name
+    : (defaultOption ? defaultOption.label : MODEL_TYPES[0].label);
 
   const div = document.createElement(TAG_DIV);
   div.className = 'hist-entry';
@@ -275,7 +323,7 @@ function renderPagination(opts: RenderOptions): void {
  * и обновляет пагинацию.
  */
 export function renderHistoryEntries(opts: RenderOptions): void {
-  const { entries, historyList, historyEmpty, histPagination, onReload } = opts;
+  const { entries, historyList, historyEmpty, histPagination, onReload, modelAvailability } = opts;
   historyList.innerHTML = '';
   if (entries.length === 0) {
     historyEmpty.style.display = 'block';
@@ -285,7 +333,7 @@ export function renderHistoryEntries(opts: RenderOptions): void {
   historyEmpty.style.display = 'none';
 
   for (const entry of entries) {
-    historyList.appendChild(renderEntryCard(entry, onReload));
+    historyList.appendChild(renderEntryCard(entry, onReload, modelAvailability));
   }
 
   // Инициализация всех кастомных select'ов — один проход после добавления всех
