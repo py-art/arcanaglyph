@@ -11,17 +11,16 @@
 // `commands::hotkeys` (тестируется без tauri).
 
 use crate::commands::EngineState;
-use crate::models;
 use crate::setup::bootstrap::cleanup_legacy_scripts;
+use crate::setup::engine_runtime::{EngineStartupState, start_engine_loader};
 #[cfg(target_os = "linux")]
 use crate::setup::events::spawn_trigger_listener;
-use crate::setup::events::{run_engine_event_loop, spawn_update_checker};
+use crate::setup::events::spawn_update_checker;
 use crate::tray;
 use crate::updater;
+use arcanaglyph_core::CoreConfig;
 use arcanaglyph_core::config::WidgetPosition;
-use arcanaglyph_core::error::ApiError;
 use arcanaglyph_core::history::HistoryDB;
-use arcanaglyph_core::{ArcanaEngine, CoreConfig};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 use tauri::{Emitter, Manager};
@@ -68,23 +67,28 @@ pub fn run_setup(
     run_startup_history_cleanup();
     spawn_retention_cleanup();
 
-    let (window_visible, window_focused) = init_window_state(app);
+    // Флаги видимости/фокуса manage-ятся в Tauri state (`window_flags`
+    // достаёт их при создании engine, в т.ч. при повторном запуске).
+    let _ = init_window_state(app);
 
     // Engine создаётся в фоне — окно показывается сразу (если не minimized)
     let engine_state: EngineState = Arc::new(OnceLock::new());
     app.manage(engine_state.clone());
+    // Статус запуска движка для фронтенда (Loading/Ready/Error); флаги окна
+    // читаются из Tauri state при создании engine (в т.ч. при retry).
+    let startup_state = Arc::new(EngineStartupState::new());
+    app.manage(startup_state.clone());
 
     let history_db = init_history_db(app)?;
     init_update_checker(app, &history_db);
 
     // Копию widget_position берём заранее — ниже config moves в engine.
     let widget_position = config.widget_position.clone();
-    spawn_engine_loader(
+    start_engine_loader(
         app.handle().clone(),
         engine_state.clone(),
+        startup_state.clone(),
         config,
-        window_visible,
-        window_focused,
         engine_fallback,
     );
 
@@ -112,7 +116,7 @@ pub fn run_setup(
     // На Win/macOS хоткей ловится in-process плагином global-shortcut — слушатель
     // не нужен.
     #[cfg(target_os = "linux")]
-    spawn_trigger_listener(engine_state.clone());
+    spawn_trigger_listener(app.handle().clone(), engine_state.clone());
 
     Ok(())
 }
@@ -238,105 +242,6 @@ fn init_update_checker(app: &tauri::App, history_db: &Arc<HistoryDB>) {
     }
     // 2. Фоновый чекер с exponential backoff.
     spawn_update_checker(app.handle().clone(), Arc::clone(history_db));
-}
-
-/// Скачивает модель активного движка и создаёт engine в фоне (строго
-/// последовательно: сначала модель на диске, затем `ArcanaEngine::new`), затем
-/// подписывает event-loop и предзагружает дополнительные модели.
-fn spawn_engine_loader(
-    app_handle: tauri::AppHandle,
-    engine_state: EngineState,
-    config: CoreConfig,
-    window_visible: Arc<AtomicBool>,
-    window_focused: Arc<AtomicBool>,
-    engine_fallback: Option<(String, String)>,
-) {
-    let active_transcriber = config.transcriber.as_str().to_string();
-    tauri::async_runtime::spawn(async move {
-        if let Err(e) = models::download::ensure_active_model(&active_transcriber, &app_handle).await {
-            tracing::error!("Не удалось подготовить модель для '{}': {}", active_transcriber, e);
-            // Парсим строку ошибки в ApiError — формат events.rs::EngineEvent::Error
-            // ожидает frontend; UI получит правильный kind (DiskSpace / Network / ModelLoad)
-            // и подходящий hint.
-            let api_err = ApiError::from_message(&format!("Не удалось скачать модель: {}", e));
-            // UI-событие best-effort; сама ошибка уже залогирована выше.
-            let _ = app_handle.emit("engine://error", &api_err);
-            return;
-        }
-
-        let result =
-            tokio::task::spawn_blocking(move || ArcanaEngine::new(config, window_visible, window_focused)).await;
-
-        match result {
-            Ok(Ok(engine)) => {
-                // Подписываемся на события ПЕРЕД set, пока есть ownership
-                let rx = engine.subscribe();
-                // OnceLock ставится один раз за жизнь процесса; Err = уже установлен.
-                let _ = engine_state.set(engine);
-                tracing::info!("Engine готов к работе");
-                // UI-событие best-effort: Err = нет окна/подписчика, не ошибка.
-                let _ = app_handle.emit("engine://model-loaded", serde_json::json!({}));
-
-                // Если при старте сработал auto-fallback на дефолтный движок — сообщаем UI,
-                // чтобы тот показал toast «движок X недоступен, используется Y».
-                if let Some((original, fallback)) = engine_fallback {
-                    // UI-событие best-effort: Err = нет окна/подписчика, не ошибка.
-                    let _ = app_handle.emit(
-                        "engine://fallback",
-                        serde_json::json!({ "original": original, "fallback": fallback }),
-                    );
-                }
-
-                // Предзагрузка дополнительных моделей в фоне
-                spawn_model_preload(&app_handle, &engine_state);
-
-                // Event loop: пробрасываем события engine → фронтенд
-                tokio::spawn(run_engine_event_loop(app_handle.clone(), engine_state.clone(), rx));
-            }
-            Ok(Err(e)) => {
-                tracing::error!("Ошибка создания engine: {}", e);
-                // `e` тут — `ArcanaError`, поэтому конвертим напрямую через from_arcana
-                // (точнее чем from_message — не теряем kind на парсинге строки).
-                let api_err = ApiError::from_arcana(&e);
-                // UI-событие best-effort; сама ошибка уже залогирована выше.
-                let _ = app_handle.emit("engine://error", &api_err);
-            }
-            Err(e) => {
-                tracing::error!("Ошибка загрузки: {:?}", e);
-            }
-        }
-    });
-}
-
-/// Предзагружает в фоне дополнительные модели из `config.preload_models` — каждую в
-/// своём `spawn_blocking`, чтобы не блокировать. На успех эмитит `engine://model-
-/// preloaded`. Вынесено из `spawn_engine_loader` ради снятия глубокой вложенности
-/// (был nesting 6). Async/Tauri-bound — проверяется live-verify, не юнитом.
-fn spawn_model_preload(app_handle: &tauri::AppHandle, engine_state: &EngineState) {
-    if engine_state.get().is_none() {
-        return;
-    }
-    let preload_list: Vec<_> = arcanaglyph_core::CoreConfig::load()
-        .ok()
-        .map(|c| c.preload_models)
-        .unwrap_or_default();
-    for t_type in preload_list {
-        let app_h = app_handle.clone();
-        let es = engine_state.clone();
-        tokio::task::spawn_blocking(move || {
-            let Some(e) = es.get() else {
-                return;
-            };
-            match e.preload_model(&t_type) {
-                Ok(name) => {
-                    tracing::info!("Модель '{}' предзагружена", name);
-                    // UI-событие best-effort: Err = нет окна/подписчика, не ошибка.
-                    let _ = app_h.emit("engine://model-preloaded", serde_json::json!({ "model": name }));
-                }
-                Err(err) => tracing::warn!("Не удалось предзагрузить модель: {}", err),
-            }
-        });
-    }
 }
 
 /// Создаёт иконку в системном трее (и скрывает её, если выключена в настройках).

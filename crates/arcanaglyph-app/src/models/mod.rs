@@ -7,4 +7,5 @@
 
 pub mod download;
 pub mod installed;
+pub mod recommendation;
 pub mod registry;

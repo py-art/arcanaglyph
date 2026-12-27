@@ -22,10 +22,17 @@ pub enum TranscriberType {
     /// GigaAM v3 E2E CTC — точный для русского (ONNX, SberDevices), быстрый CTC-декод.
     GigaAm,
     /// GigaAM v3 E2E RNN-T — точнее CTC (WER ~8.4% vs ~9.2%), но тяжелее
-    /// (encoder+decoder+joint, greedy-декод). Дефолтный движок.
-    #[default]
+    /// (encoder+decoder+joint, greedy-декод). Предыдущая дефолтная модель.
     #[serde(rename = "gigaam-rnnt")]
     GigaAmRnnt,
+    /// GigaAM v4 E2E CTC — ru+en (ONNX, SberDevices), быстрый CTC-декод.
+    #[serde(rename = "gigaam-v4-ctc")]
+    GigaAmV4Ctc,
+    /// GigaAM v4 E2E RNN-T — ru+en (ONNX, SberDevices), encoder+decoder+joint,
+    /// greedy-декод. Дефолтная модель для новых установок.
+    #[default]
+    #[serde(rename = "gigaam-v4-rnnt")]
+    GigaAmV4Rnnt,
     /// Qwen3-ASR — мультиязычный (ONNX, Alibaba)
     Qwen3Asr,
 }
@@ -37,6 +44,8 @@ impl TranscriberType {
     const WHISPER_ID: &str = "whisper";
     const GIGAAM_ID: &str = "gigaam";
     const GIGAAM_RNNT_ID: &str = "gigaam-rnnt";
+    const GIGAAM_V4_CTC_ID: &str = "gigaam-v4-ctc";
+    const GIGAAM_V4_RNNT_ID: &str = "gigaam-v4-rnnt";
     const QWEN3ASR_ID: &str = "qwen3asr";
 
     /// Включён ли этот движок в текущую сборку через cargo feature.
@@ -47,14 +56,17 @@ impl TranscriberType {
         match self {
             Self::Vosk => cfg!(feature = "vosk"),
             Self::Whisper => cfg!(feature = "whisper"),
-            Self::GigaAm | Self::GigaAmRnnt => cfg!(feature = "gigaam") || cfg!(feature = "gigaam-system-ort"),
+            Self::GigaAm | Self::GigaAmRnnt | Self::GigaAmV4Ctc | Self::GigaAmV4Rnnt => {
+                cfg!(feature = "gigaam") || cfg!(feature = "gigaam-system-ort")
+            }
             Self::Qwen3Asr => cfg!(feature = "qwen3asr"),
         }
     }
 
     /// Список движков, скомпилированных в текущую сборку.
     /// Используется фронтендом для отрисовки disabled-пунктов в dropdown'е.
-    /// Порядок — как в UI-реестре моделей: RNN-T (дефолт) идёт перед CTC.
+    /// Порядок — как в UI-реестре моделей: RNN-T v3 (дефолт) идёт перед CTC,
+    /// а новые v4-варианты добавлены в конец, чтобы не менять порядок fallback'а.
     pub fn compiled_engines() -> Vec<TranscriberType> {
         [
             Self::Vosk,
@@ -62,6 +74,8 @@ impl TranscriberType {
             Self::GigaAmRnnt,
             Self::GigaAm,
             Self::Qwen3Asr,
+            Self::GigaAmV4Rnnt,
+            Self::GigaAmV4Ctc,
         ]
         .into_iter()
         .filter(Self::is_compiled_in)
@@ -75,6 +89,8 @@ impl TranscriberType {
             Self::Whisper => Self::WHISPER_ID,
             Self::GigaAm => Self::GIGAAM_ID,
             Self::GigaAmRnnt => Self::GIGAAM_RNNT_ID,
+            Self::GigaAmV4Ctc => Self::GIGAAM_V4_CTC_ID,
+            Self::GigaAmV4Rnnt => Self::GIGAAM_V4_RNNT_ID,
             Self::Qwen3Asr => Self::QWEN3ASR_ID,
         }
     }
@@ -86,6 +102,8 @@ impl TranscriberType {
             Self::WHISPER_ID => Some(Self::Whisper),
             Self::GIGAAM_ID => Some(Self::GigaAm),
             Self::GIGAAM_RNNT_ID => Some(Self::GigaAmRnnt),
+            Self::GIGAAM_V4_CTC_ID => Some(Self::GigaAmV4Ctc),
+            Self::GIGAAM_V4_RNNT_ID => Some(Self::GigaAmV4Rnnt),
             Self::QWEN3ASR_ID => Some(Self::Qwen3Asr),
             _ => None,
         }
@@ -129,6 +147,15 @@ pub struct CoreConfig {
     /// Директория: v3_e2e_rnnt_{encoder,decoder,joint}.int8.onnx + v3_e2e_rnnt_vocab.txt
     #[serde(default = "default_gigaam_rnnt_model_path")]
     pub gigaam_rnnt_model_path: PathBuf,
+    /// Путь к директории GigaAM v4 E2E CTC (для transcriber = "gigaam-v4-ctc")
+    /// Директория: v4_ctc.int8.onnx + v4_ctc_e2e_vocab.txt
+    #[serde(default = "default_gigaam_v4_ctc_model_path")]
+    pub gigaam_v4_ctc_model_path: PathBuf,
+    /// Путь к директории GigaAM v4 E2E RNN-T (для transcriber = "gigaam-v4-rnnt")
+    /// Директория: v4_rnnt_encoder.int8.onnx + v4_rnnt_e2e_decoder.int8.onnx +
+    /// v4_rnnt_e2e_joint.int8.onnx + v4_rnnt_e2e_vocab.txt
+    #[serde(default = "default_gigaam_v4_rnnt_model_path")]
+    pub gigaam_v4_rnnt_model_path: PathBuf,
     /// Путь к директории Qwen3-ASR (для transcriber = "qwen3asr")
     /// Директория: onnx_models/ (4 onnx файла + embed_tokens.bin) + tokenizer.json
     #[serde(default = "default_qwen3asr_model_path")]
@@ -211,6 +238,8 @@ const WHISPER_MODEL_FILE: &str = "ggml-large-v3-turbo.bin";
 const QWEN3ASR_MODEL_DIR: &str = "qwen3-asr-0.6b";
 const GIGAAM_CTC_MODEL_DIR: &str = "gigaam-v3-e2e-ctc";
 const GIGAAM_RNNT_MODEL_DIR: &str = "gigaam-v3-e2e-rnnt";
+const GIGAAM_V4_CTC_MODEL_DIR: &str = "gigaam-v4-e2e-ctc";
+const GIGAAM_V4_RNNT_MODEL_DIR: &str = "gigaam-v4-e2e-rnnt";
 
 /// Путь к элементу модели в базовой директории моделей: единая точка сборки
 /// для всех `default_*_model_path()`, чтобы база (с fallback) резолвилась одинаково.
@@ -232,6 +261,14 @@ fn default_gigaam_model_path() -> PathBuf {
 
 fn default_gigaam_rnnt_model_path() -> PathBuf {
     default_model_path(GIGAAM_RNNT_MODEL_DIR)
+}
+
+fn default_gigaam_v4_ctc_model_path() -> PathBuf {
+    default_model_path(GIGAAM_V4_CTC_MODEL_DIR)
+}
+
+fn default_gigaam_v4_rnnt_model_path() -> PathBuf {
+    default_model_path(GIGAAM_V4_RNNT_MODEL_DIR)
 }
 
 fn default_true() -> bool {
@@ -339,13 +376,17 @@ impl Default for CoreConfig {
         let qwen3asr_model_path = models.join(QWEN3ASR_MODEL_DIR);
         let gigaam_model_path = models.join(GIGAAM_CTC_MODEL_DIR);
         let gigaam_rnnt_model_path = models.join(GIGAAM_RNNT_MODEL_DIR);
+        let gigaam_v4_ctc_model_path = models.join(GIGAAM_V4_CTC_MODEL_DIR);
+        let gigaam_v4_rnnt_model_path = models.join(GIGAAM_V4_RNNT_MODEL_DIR);
 
         Self {
-            transcriber: TranscriberType::Vosk,
+            transcriber: TranscriberType::GigaAmV4Rnnt,
             model_path,
             whisper_model_path,
             gigaam_model_path,
             gigaam_rnnt_model_path,
+            gigaam_v4_ctc_model_path,
+            gigaam_v4_rnnt_model_path,
             qwen3asr_model_path,
             sample_rate: DEFAULT_SAMPLE_RATE,
             max_record_secs: DEFAULT_MAX_RECORD_SECS,
@@ -385,12 +426,13 @@ impl CoreConfig {
             .unwrap_or(self.mic_gain)
     }
 
-    /// Дефолтный конфиг для новых пользователей: движок GigaAM v3 RNN-T —
-    /// самый точный для русского (WER ~8.4%). При первом запуске модель
-    /// (encoder/decoder/joint + словарь) скачивается автоматически.
-    pub fn default_gigaam_rnnt() -> Self {
+    /// Дефолтный конфиг для новых пользователей: движок GigaAM v4 RNN-T —
+    /// точнее и поддерживает русский и английский (WER ~5.99% против ~9.51% у v3).
+    /// При первом запуске модель (encoder/decoder/joint + словарь) скачивается
+    /// автоматически. Имя функции оставлено для совместимости с прежними вызовами.
+    pub fn default_gigaam_v4_rnnt() -> Self {
         Self {
-            transcriber: TranscriberType::GigaAmRnnt,
+            transcriber: TranscriberType::GigaAmV4Rnnt,
             ..Self::default()
         }
     }
@@ -461,6 +503,8 @@ impl CoreConfig {
             TranscriberType::Whisper => &self.whisper_model_path,
             TranscriberType::GigaAm => &self.gigaam_model_path,
             TranscriberType::GigaAmRnnt => &self.gigaam_rnnt_model_path,
+            TranscriberType::GigaAmV4Ctc => &self.gigaam_v4_ctc_model_path,
+            TranscriberType::GigaAmV4Rnnt => &self.gigaam_v4_rnnt_model_path,
             TranscriberType::Qwen3Asr => &self.qwen3asr_model_path,
         };
         path.file_name()
@@ -500,7 +544,7 @@ impl CoreConfig {
         }
 
         // Нет настроек в БД — пробуем импортировать из config.toml
-        let config = Self::import_legacy_toml()?.unwrap_or_else(Self::default_gigaam_rnnt);
+        let config = Self::import_legacy_toml()?.unwrap_or_else(Self::default_gigaam_v4_rnnt);
 
         // Сохраняем в БД
         config.save()?;
@@ -559,7 +603,7 @@ mod tests {
     #[test]
     fn test_default_config_has_valid_values() {
         let config = CoreConfig::default();
-        assert_eq!(config.transcriber, TranscriberType::Vosk);
+        assert_eq!(config.transcriber, TranscriberType::GigaAmV4Rnnt);
         assert_eq!(config.sample_rate, 48000);
         assert_eq!(config.max_record_secs, 20);
         assert!(config.auto_type);
@@ -568,6 +612,17 @@ mod tests {
         assert!(config.model_path.ends_with("models/vosk-model-ru-0.42"));
         assert!(config.whisper_model_path.ends_with("models/ggml-large-v3-turbo.bin"));
         assert!(config.gigaam_model_path.ends_with("models/gigaam-v3-e2e-ctc"));
+        assert!(config.gigaam_rnnt_model_path.ends_with("models/gigaam-v3-e2e-rnnt"));
+        assert!(config.gigaam_v4_ctc_model_path.ends_with("models/gigaam-v4-e2e-ctc"));
+        assert!(config.gigaam_v4_rnnt_model_path.ends_with("models/gigaam-v4-e2e-rnnt"));
+    }
+
+    #[test]
+    fn test_default_model_is_gigaam_v4_rnnt() {
+        // Дефолтный движок новых пользователей — GigaAM v4 RNN-T.
+        let config = CoreConfig::default_gigaam_v4_rnnt();
+        assert_eq!(config.transcriber, TranscriberType::GigaAmV4Rnnt);
+        assert_eq!(config.transcriber.as_str(), "gigaam-v4-rnnt");
     }
 
     #[test]
@@ -576,6 +631,9 @@ mod tests {
             TranscriberType::Vosk,
             TranscriberType::Whisper,
             TranscriberType::GigaAm,
+            TranscriberType::GigaAmRnnt,
+            TranscriberType::GigaAmV4Ctc,
+            TranscriberType::GigaAmV4Rnnt,
             TranscriberType::Qwen3Asr,
         ] {
             assert_eq!(
@@ -595,6 +653,9 @@ mod tests {
             model_path: PathBuf::from("/models/vosk-model-ru-0.42"),
             whisper_model_path: PathBuf::from("/models/ggml-large-v3-turbo.bin"),
             gigaam_model_path: PathBuf::from("/models/gigaam-v3-e2e-ctc"),
+            gigaam_rnnt_model_path: PathBuf::from("/models/gigaam-v3-e2e-rnnt"),
+            gigaam_v4_ctc_model_path: PathBuf::from("/models/gigaam-v4-e2e-ctc"),
+            gigaam_v4_rnnt_model_path: PathBuf::from("/models/gigaam-v4-e2e-rnnt"),
             qwen3asr_model_path: PathBuf::from("/models/qwen3-asr"),
             ..CoreConfig::default()
         };
@@ -604,6 +665,18 @@ mod tests {
             "ggml-large-v3-turbo.bin"
         );
         assert_eq!(config.model_name_for(&TranscriberType::GigaAm), "gigaam-v3-e2e-ctc");
+        assert_eq!(
+            config.model_name_for(&TranscriberType::GigaAmRnnt),
+            "gigaam-v3-e2e-rnnt"
+        );
+        assert_eq!(
+            config.model_name_for(&TranscriberType::GigaAmV4Ctc),
+            "gigaam-v4-e2e-ctc"
+        );
+        assert_eq!(
+            config.model_name_for(&TranscriberType::GigaAmV4Rnnt),
+            "gigaam-v4-e2e-rnnt"
+        );
         assert_eq!(config.model_name_for(&TranscriberType::Qwen3Asr), "qwen3-asr");
         // transcriber_model_name делегирует в model_name_for по активному типу.
         let active = CoreConfig {
@@ -650,6 +723,8 @@ auto_type = false
             whisper_model_path: PathBuf::from("/tmp/test-whisper-model"),
             gigaam_model_path: PathBuf::from("/tmp/test-gigaam-model"),
             gigaam_rnnt_model_path: PathBuf::from("/tmp/test-gigaam-rnnt-model"),
+            gigaam_v4_ctc_model_path: PathBuf::from("/tmp/test-gigaam-v4-ctc-model"),
+            gigaam_v4_rnnt_model_path: PathBuf::from("/tmp/test-gigaam-v4-rnnt-model"),
             qwen3asr_model_path: PathBuf::from("/tmp/test-qwen3asr-model"),
             sample_rate: 16000,
             max_record_secs: 30,
@@ -733,14 +808,66 @@ auto_type = false
         assert_eq!(TranscriberType::Vosk.as_str(), "vosk");
         assert_eq!(TranscriberType::Whisper.as_str(), "whisper");
         assert_eq!(TranscriberType::GigaAm.as_str(), "gigaam");
+        assert_eq!(TranscriberType::GigaAmRnnt.as_str(), "gigaam-rnnt");
+        assert_eq!(TranscriberType::GigaAmV4Ctc.as_str(), "gigaam-v4-ctc");
+        assert_eq!(TranscriberType::GigaAmV4Rnnt.as_str(), "gigaam-v4-rnnt");
         assert_eq!(TranscriberType::Qwen3Asr.as_str(), "qwen3asr");
+    }
+
+    #[test]
+    fn test_transcriber_serde_roundtrip_for_v4_ids() {
+        // Persisted JSON в SQLite использует serde-имена: v4-варианты обязаны
+        // сериализоваться в те же строковые id, что as_str/from_id.
+        for (t, id) in [
+            (TranscriberType::GigaAmV4Ctc, "gigaam-v4-ctc"),
+            (TranscriberType::GigaAmV4Rnnt, "gigaam-v4-rnnt"),
+        ] {
+            let json = serde_json::to_string(&t).expect("сериализация типа");
+            assert_eq!(json, format!("\"{id}\""));
+            let back: TranscriberType = serde_json::from_str(&json).expect("десериализация типа");
+            assert_eq!(back, t);
+        }
     }
 
     #[test]
     fn test_gigaam_compiled_in_default() {
         // GigaAm включён во всех наших сборках (default feature `gigaam`).
         assert!(TranscriberType::GigaAm.is_compiled_in());
-        assert!(TranscriberType::compiled_engines().contains(&TranscriberType::GigaAm));
+        assert!(TranscriberType::GigaAmRnnt.is_compiled_in());
+        assert!(TranscriberType::GigaAmV4Ctc.is_compiled_in());
+        assert!(TranscriberType::GigaAmV4Rnnt.is_compiled_in());
+        let compiled = TranscriberType::compiled_engines();
+        assert!(compiled.contains(&TranscriberType::GigaAm));
+        assert!(compiled.contains(&TranscriberType::GigaAmRnnt));
+        assert!(compiled.contains(&TranscriberType::GigaAmV4Ctc));
+        assert!(compiled.contains(&TranscriberType::GigaAmV4Rnnt));
+        // Дефолтный движок — GigaAM v4 RNN-T.
+        assert_eq!(TranscriberType::default(), TranscriberType::GigaAmV4Rnnt);
+        // Порядок compiled_engines оставлен прежним: v4-варианты в конце списка.
+        let pos = |t: &TranscriberType| compiled.iter().position(|x| x == t).expect("движок в списке");
+        assert!(pos(&TranscriberType::GigaAmV4Rnnt) > pos(&TranscriberType::GigaAmRnnt));
+        assert!(pos(&TranscriberType::GigaAmV4Ctc) > pos(&TranscriberType::GigaAm));
+    }
+
+    #[test]
+    fn test_deserialize_old_config_without_v4_fields_uses_defaults() {
+        // Старый persisted-конфиг (TOML/SQLite JSON) без новых полей v4 должен
+        // десериализоваться: serde(default) подставляет дефолтные каталоги моделей.
+        let config = CoreConfig::default();
+        let full = serde_json::to_string(&config).expect("сериализация");
+        let mut value: serde_json::Value = serde_json::from_str(&full).expect("json");
+        let obj = value.as_object_mut().expect("объект");
+        assert!(obj.remove("gigaam_v4_ctc_model_path").is_some());
+        assert!(obj.remove("gigaam_v4_rnnt_model_path").is_some());
+        let old_json = serde_json::to_string(&value).expect("json без v4");
+        let restored: CoreConfig = serde_json::from_str(&old_json).expect("десериализация старого конфига");
+        assert!(restored.gigaam_v4_ctc_model_path.ends_with("models/gigaam-v4-e2e-ctc"));
+        assert!(
+            restored
+                .gigaam_v4_rnnt_model_path
+                .ends_with("models/gigaam-v4-e2e-rnnt")
+        );
+        assert_eq!(restored.transcriber, config.transcriber);
     }
 
     #[test]

@@ -16,6 +16,8 @@ use super::SpeechModelInfo;
 pub static MODEL: SpeechModelInfo = SpeechModelInfo {
     id: "qwen3-asr-0.6b",
     display_name: "Qwen3-ASR 0.6B",
+    provider: "Alibaba",
+    family: "qwen3-asr",
     transcriber_type: "qwen3asr",
     default_filename: "qwen3-asr-0.6b",
     description: "Мультиязычная модель от Alibaba. 52 языка, высокая точность, авторегрессивный decoder.",

@@ -18,6 +18,8 @@ use super::SpeechModelInfo;
 pub static MODEL: SpeechModelInfo = SpeechModelInfo {
     id: "gigaam-v3-e2e-ctc",
     display_name: "GigaAM v3 E2E CTC",
+    provider: "SberDevices",
+    family: "gigaam",
     transcriber_type: "gigaam",
     default_filename: "gigaam-v3-e2e-ctc",
     description: "Лучшая модель для русского от SberDevices. WER ~8.4%, пунктуация, INT8 квантизация.",

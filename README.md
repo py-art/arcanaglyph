@@ -9,12 +9,13 @@
 
 | Движок | Модель | WER (рус.) | Размер | Скорость |
 | --- | --- | --- | --- | --- |
-| **GigaAM v3** (по умолчанию) | v3_e2e_ctc.int8.onnx | **~8.4%** | 225 МБ | ~0.8 сек / 5 сек |
+| **GigaAM v4 RNN-T** (по умолчанию) | v4_rnnt_encoder.int8.onnx | **~6.0%** | ~253 МБ | зависит от CPU |
+| GigaAM v3 RNN-T (предыдущая) | v3_e2e_rnnt_encoder.int8.onnx | ~8.4% | 225 МБ | ~0.8 сек / 5 сек |
 | Whisper | ggml-large-v3-turbo.bin | ~14% | 1.5 ГБ | 30-70 сек / 10 сек |
 | Vosk | vosk-model-ru-0.42 | ~11% | 42 МБ | Real-time (streaming) |
 | Qwen3-ASR | 0.6B ONNX | ~6% (мульти) | 2.5 ГБ | ~5 сек / 5 сек |
 
-При первом запуске автоматически скачивается GigaAM v3 (~225 МБ).
+При первом запуске автоматически скачивается GigaAM v4 RNN-T (~253 МБ).
 Остальные модели можно скачать из настроек приложения (вкладка «Модели»).
 
 ## Горячие клавиши
@@ -39,7 +40,7 @@ sudo apt-get install build-essential libasound2-dev libgtk-3-dev \
 make run
 ```
 
-При первом запуске GigaAM v3 скачается автоматически в `~/.local/share/arcanaglyph/models/`.
+При первом запуске GigaAM v4 RNN-T скачается автоматически в `~/.local/share/arcanaglyph/models/`.
 
 ### CPU без AVX (старые Celeron/Atom)
 

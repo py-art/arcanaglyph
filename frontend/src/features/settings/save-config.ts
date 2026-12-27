@@ -29,8 +29,8 @@ export function resolveWhisperSelection(
 
 /** Список движков с включённым preload-тумблером (порядок — как в форме). */
 function collectPreloadSelection(): string[] {
-  return ['vosk', ENGINE_WHISPER, 'gigaam', 'gigaam-rnnt', 'qwen3asr']
-    .filter(e => document.getElementById(`s-preload-${e}`)!.classList.contains('on'));
+  return ['vosk', ENGINE_WHISPER, 'gigaam-rnnt', 'gigaam', 'gigaam-v4-rnnt', 'gigaam-v4-ctc', 'qwen3asr']
+    .filter(e => document.getElementById(`s-preload-${e}`)?.classList.contains('on'));
 }
 
 /**
@@ -57,6 +57,8 @@ export function getFormConfig(): SettingsConfigSnapshot {
     whisper_model_path: whisperPathOverride || getModelPathFromCard(ENGINE_WHISPER),
     gigaam_model_path: getModelPathFromCard('gigaam'),
     gigaam_rnnt_model_path: getModelPathFromCard('gigaam-rnnt'),
+    gigaam_v4_ctc_model_path: getModelPathFromCard('gigaam-v4-ctc'),
+    gigaam_v4_rnnt_model_path: getModelPathFromCard('gigaam-v4-rnnt'),
     qwen3asr_model_path: getModelPathFromCard('qwen3asr'),
     models_base_dir: (document.getElementById('s-models-base-dir') as HTMLInputElement).value,
     sample_rate: parseInt(sampleRateSel.dataset.value || '0'),

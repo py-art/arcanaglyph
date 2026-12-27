@@ -6,8 +6,129 @@
 // что вызывающий код (Tauri-spawn и команда `download_model`) ожидает
 // именно `Result<_, String>`.
 
-use super::installed::{config_model_path, is_model_installed};
+use super::installed::{config_model_path, config_model_path_mut, is_model_installed};
+use crate::net::{self, HttpRoute};
 use arcanaglyph_core::CoreConfig;
+use arcanaglyph_core::error::ModelDownloadErrorKind;
+use arcanaglyph_core::transcription_models::SpeechModelInfo;
+
+/// Классифицированная ошибка скачивания модели.
+///
+/// `message` — короткий понятный русский текст для UI (без сырого URL и
+/// английского текста reqwest); `detail` — технические детали для лога.
+#[derive(Debug, Clone)]
+pub(crate) struct DownloadError {
+    pub kind: ModelDownloadErrorKind,
+    pub message: String,
+    pub detail: String,
+}
+
+impl DownloadError {
+    fn new(kind: ModelDownloadErrorKind, message: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            detail: detail.into(),
+        }
+    }
+
+    /// Транспортная сетевая ошибка (соединение/DNS/TLS/таймаут).
+    fn network(filename: &str, detail: impl Into<String>) -> Self {
+        Self::new(
+            ModelDownloadErrorKind::Network,
+            format!("Ошибка запроса при скачивании {filename}: нет соединения с сервером"),
+            detail,
+        )
+    }
+
+    /// Постоянная недоступность источника модели (HTTP 404/410).
+    fn permanent_unavailable(filename: &str, status: u16, detail: impl Into<String>) -> Self {
+        Self::new(
+            ModelDownloadErrorKind::PermanentUnavailable,
+            format!("Файл модели {filename} недоступен на сервере (HTTP {status})"),
+            detail,
+        )
+    }
+
+    /// Иная HTTP-ошибка сервера (кроме 404/410).
+    fn http_status(filename: &str, status: u16, detail: impl Into<String>) -> Self {
+        Self::new(
+            ModelDownloadErrorKind::HttpStatus,
+            format!("Сервер вернул ошибку {status} при скачивании {filename}"),
+            detail,
+        )
+    }
+
+    /// Ошибка локального ввода-вывода: выделяет нехватку места (`DiskSpace`).
+    fn io(context: &str, err: &std::io::Error) -> Self {
+        if is_no_space_error(err) {
+            Self::new(
+                ModelDownloadErrorKind::DiskSpace,
+                format!("Недостаточно места на диске: {context}"),
+                err.to_string(),
+            )
+        } else {
+            Self::new(
+                ModelDownloadErrorKind::Other,
+                format!("Ошибка записи на диск: {context}"),
+                err.to_string(),
+            )
+        }
+    }
+
+    /// Ошибка из произвольного текста (zip-распаковка и т.п.): по тексту
+    /// определяет только нехватку места, остальное — `Other`.
+    fn from_text(message: impl Into<String>, detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        let kind = if detail.contains("No space left") || detail.contains("not enough space") {
+            ModelDownloadErrorKind::DiskSpace
+        } else {
+            ModelDownloadErrorKind::Other
+        };
+        Self::new(kind, message, detail)
+    }
+
+    /// Повреждённый/недокачанный файл (не прошёл проверку размера).
+    fn corrupted(message: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self::new(ModelDownloadErrorKind::Corrupted, message, detail)
+    }
+
+    fn other(message: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self::new(ModelDownloadErrorKind::Other, message, detail)
+    }
+}
+
+impl std::fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DownloadError {}
+
+/// Признак ошибки «нет места на диске» для std::io::Error.
+fn is_no_space_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::StorageFull {
+        return true;
+    }
+    let s = err.to_string();
+    s.contains("No space left") || s.contains("not enough space") || s.contains("There is not enough space")
+}
+
+/// Итог подготовки модели активного движка: какой движок и путь реально
+/// запускать (с учётом перебазирования в текущий `models_base_dir` и
+/// ограниченного fallback'а на парную модель GigaAM).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreparedActiveModel {
+    /// Строковый id движка, который реально запускать (обычно совпадает с
+    /// активным; при model-fallback — парный движок GigaAM).
+    pub transcriber: String,
+    /// Фактический путь к модели (файл для Whisper, каталог для остальных).
+    /// Пустой для неизвестного движка (engine create вернёт свою ошибку).
+    pub path: std::path::PathBuf,
+    /// Сработавший ограниченный fallback: `(исходный id модели, id замены)`.
+    pub model_fallback: Option<(String, String)>,
+}
 
 /// Контекст пакетной загрузки одной модели: инварианты, общие для главного файла
 /// и всех extra-файлов (одинаковы во всех вызовах `download_file` в пределах модели).
@@ -41,7 +162,7 @@ async fn stream_to_file<R: tauri::Runtime>(
     file: &mut tokio::fs::File,
     filename: &str,
     file_idx: usize,
-) -> Result<u64, String> {
+) -> Result<u64, DownloadError> {
     use futures_util::StreamExt;
     use tauri::Emitter;
 
@@ -51,10 +172,10 @@ async fn stream_to_file<R: tauri::Runtime>(
     let mut last_progress: u64 = 0;
 
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("Ошибка скачивания {}: {}", filename, e))?;
+        let chunk = chunk.map_err(|e| DownloadError::network(filename, format!("{filename}: {e}")))?;
         tokio::io::AsyncWriteExt::write_all(file, &chunk)
             .await
-            .map_err(|e| format!("Ошибка записи {}: {}", filename, e))?;
+            .map_err(|e| DownloadError::io(&format!("не удалось записать {filename}"), &e))?;
 
         downloaded += chunk.len() as u64;
         let progress_pct = (downloaded * 100).checked_div(total_size).unwrap_or(0);
@@ -78,25 +199,169 @@ async fn stream_to_file<R: tauri::Runtime>(
     Ok(downloaded)
 }
 
+/// Транспортная ли ошибка reqwest (соединение/DNS/TLS/таймаут) — только для
+/// таких имеет смысл повтор через прямое соединение после системного маршрута.
+fn is_transport_error(err: &reqwest::Error) -> bool {
+    err.is_connect() || err.is_timeout() || err.is_request() || err.is_dns()
+}
+
+/// Одна попытка скачивания через уже собранный клиент (свежий на каждый вызов).
+/// Возвращает `DownloadError` с классификацией: HTTP 404/410 → постоянная
+/// недоступность, транспортные ошибки → `Network`, ошибки диска → `DiskSpace`.
+async fn attempt_download<R: tauri::Runtime>(
+    client: &reqwest::Client,
+    ctx: &DownloadCtx<'_, R>,
+    url: &str,
+    dest: &std::path::Path,
+    file_idx: usize,
+    min_size: Option<u64>,
+) -> Result<(), DownloadError> {
+    let filename = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    // Временный файл *.partial: по успеху atomic rename в dest.
+    let partial = {
+        let mut s = dest.as_os_str().to_os_string();
+        s.push(".partial");
+        std::path::PathBuf::from(s)
+    };
+    let response = client.get(url).send().await.map_err(|e| {
+        let detail = format!("GET {url}: {e}");
+        if is_transport_error(&e) {
+            DownloadError::network(filename, detail)
+        } else {
+            DownloadError::other(format!("Ошибка запроса при скачивании {filename}"), detail)
+        }
+    })?;
+
+    // Проверяем HTTP-статус ДО открытия файла: 404/410 отдают HTML-страницу,
+    // которую раньше «успешно» писали в .partial и падали по размеру.
+    let status = response.status();
+    if !status.is_success() {
+        let detail = format!("GET {url}: HTTP {status}");
+        return Err(
+            if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
+                DownloadError::permanent_unavailable(filename, status.as_u16(), detail)
+            } else {
+                DownloadError::http_status(filename, status.as_u16(), detail)
+            },
+        );
+    }
+
+    let mut file = tokio::fs::File::create(&partial)
+        .await
+        .map_err(|e| DownloadError::io(&format!("не удалось создать временный файл {filename}"), &e))?;
+
+    let downloaded = stream_to_file(ctx, response, &mut file, filename, file_idx).await?;
+
+    // Гарантируем, что данные сброшены на диск перед rename
+    if let Err(e) = tokio::io::AsyncWriteExt::flush(&mut file).await {
+        return Err(DownloadError::io(
+            &format!("не удалось сбросить {filename} на диск"),
+            &e,
+        ));
+    }
+    drop(file);
+
+    // Валидация размера до rename — иначе мы рискуем «успешно» переименовать обрезанный файл.
+    if let Some(min) = min_size
+        && downloaded < min
+    {
+        return Err(DownloadError::corrupted(
+            format!(
+                "Скачано {} байт для {}, ожидалось не меньше {} (источник вернул обрезанный ответ)",
+                downloaded, filename, min
+            ),
+            format!("{url}: downloaded {downloaded} < min_size {min}"),
+        ));
+    }
+
+    tokio::fs::rename(&partial, dest).await.map_err(|e| {
+        DownloadError::io(
+            &format!("не удалось переименовать временный файл в {}", dest.display()),
+            &e,
+        )
+    })?;
+    Ok(())
+}
+
+/// Подпись маршрута для лога.
+fn route_label(route: HttpRoute) -> &'static str {
+    match route {
+        HttpRoute::System => "системный",
+        HttpRoute::Direct => "напрямую",
+    }
+}
+
+/// Одна попытка скачивания через заданный маршрут со свежим HTTP-клиентом.
+/// В `Err((err, retry_direct))` флаг `retry_direct` истинен для транспортной
+/// ошибки системного маршрута, когда клиент шёл через прокси — есть смысл
+/// повторить напрямую через `.no_proxy()`.
+async fn download_via_route<R: tauri::Runtime>(
+    ctx: &DownloadCtx<'_, R>,
+    url: &str,
+    dest: &std::path::Path,
+    file_idx: usize,
+    min_size: Option<u64>,
+    route: HttpRoute,
+) -> Result<(), (DownloadError, bool)> {
+    let filename = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let built = net::build_model_download_client(route).map_err(|e| {
+        (
+            DownloadError::other("Не удалось создать HTTP-клиент для скачивания модели", e.to_string()),
+            false,
+        )
+    })?;
+    let label = route_label(route);
+    tracing::info!(
+        "Скачивание {}: маршрут {} (через прокси: {})",
+        filename,
+        label,
+        built.uses_proxy
+    );
+
+    match attempt_download(&built.client, ctx, url, dest, file_idx, min_size).await {
+        Ok(()) => {
+            if route == HttpRoute::Direct {
+                tracing::info!(
+                    "Скачивание {}: успешно напрямую после ошибки системного маршрута",
+                    filename
+                );
+            }
+            Ok(())
+        }
+        Err(err) => {
+            tracing::warn!(
+                "Скачивание {}: ошибка маршрута '{}' ({:?}): {}",
+                filename,
+                label,
+                err.kind,
+                err.detail
+            );
+            let retry_direct =
+                route == HttpRoute::System && err.kind == ModelDownloadErrorKind::Network && built.uses_proxy;
+            if retry_direct {
+                tracing::warn!(
+                    "Скачивание {}: транспортная ошибка через системный прокси — повторяю напрямую",
+                    filename
+                );
+            }
+            Err((err, retry_direct))
+        }
+    }
+}
+
 pub(crate) async fn download_file<R: tauri::Runtime>(
     ctx: &DownloadCtx<'_, R>,
     url: &str,
     dest: &std::path::Path,
     file_idx: usize,
     min_size: Option<u64>,
-) -> Result<(), String> {
+) -> Result<(), DownloadError> {
     if let Some(parent) = dest.parent() {
         // Ошибку не логируем отдельно: создание файла ниже вернёт её с контекстом.
         let _ = tokio::fs::create_dir_all(parent).await;
     }
 
     let filename = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    // Скачиваем во временный *.partial, по успеху делаем atomic rename.
-    let partial = {
-        let mut s = dest.as_os_str().to_os_string();
-        s.push(".partial");
-        std::path::PathBuf::from(s)
-    };
     tracing::info!(
         "Скачивание [{}/{}] {} → {}",
         file_idx + 1,
@@ -105,41 +370,16 @@ pub(crate) async fn download_file<R: tauri::Runtime>(
         dest.display()
     );
 
-    let response = reqwest::get(url)
-        .await
-        .map_err(|e| format!("Ошибка запроса {}: {}", filename, e))?;
-
-    let mut file = tokio::fs::File::create(&partial)
-        .await
-        .map_err(|e| format!("Не удалось создать {}: {}", partial.display(), e))?;
-
-    let downloaded = stream_to_file(ctx, response, &mut file, filename, file_idx).await?;
-
-    // Гарантируем, что данные сброшены на диск перед rename
-    if let Err(e) = tokio::io::AsyncWriteExt::flush(&mut file).await {
-        return Err(format!("Ошибка flush {}: {}", filename, e));
+    // Системный маршрут (env → системный прокси ОС → direct), при транспортной
+    // ошибке через прокси — одна резервная попытка напрямую через `.no_proxy()`.
+    // Клиент создаётся заново на каждую попытку, чтобы подхватить изменения VPN/прокси.
+    match download_via_route(ctx, url, dest, file_idx, min_size, HttpRoute::System).await {
+        Ok(()) => Ok(()),
+        Err((_err, true)) => download_via_route(ctx, url, dest, file_idx, min_size, HttpRoute::Direct)
+            .await
+            .map_err(|(err, _)| err),
+        Err((err, false)) => Err(err),
     }
-    drop(file);
-
-    // Валидация размера до rename — иначе мы рискуем «успешно» переименовать обрезанный файл.
-    if let Some(min) = min_size
-        && downloaded < min
-    {
-        return Err(format!(
-            "Скачано {} байт для {}, ожидалось не меньше {} (источник вернул обрезанный ответ)",
-            downloaded, filename, min
-        ));
-    }
-
-    tokio::fs::rename(&partial, dest).await.map_err(|e| {
-        format!(
-            "Не удалось переименовать {} → {}: {}",
-            partial.display(),
-            dest.display(),
-            e
-        )
-    })?;
-    Ok(())
 }
 
 /// Распаковывает `.zip`, рассчитывая что архив имеет top-level директорию с именем,
@@ -253,11 +493,21 @@ async fn cleanup_extraction_artifacts(zip_path: &std::path::Path, model_dir: &st
     }
 }
 
-/// Резолвит путь к модели активного движка из конфига. `None` — неизвестный тип
-/// движка: вызывающий код тогда просто выходит (engine create вернёт нормальную ошибку).
-/// Чистая функция — тестируема без диска.
-fn resolve_active_model_path(cfg: &CoreConfig, transcriber_type: &str) -> Option<std::path::PathBuf> {
-    config_model_path(cfg, transcriber_type).map(std::path::Path::to_path_buf)
+/// План подготовки активной модели: какой путь фактически использовать и
+/// нужно ли его перебазировать/скачивать. Чистая по логике (только чтение
+/// диска через `is_model_installed`) — тестируема на tempdir.
+#[derive(Debug, Clone)]
+struct ActiveModelPlan {
+    /// Запись реестра для активного движка (`None` — движка нет в реестре).
+    model: Option<&'static SpeechModelInfo>,
+    /// Путь, который нужно использовать/в который скачивать модель.
+    path: std::path::PathBuf,
+    /// Текущий путь из конфига (для сравнения и перебазирования).
+    config_path: std::path::PathBuf,
+    /// Установлена ли модель по итоговому пути.
+    installed: bool,
+    /// Итоговый путь отличается от пути в конфиге — нужно обновить config.
+    rebased: bool,
 }
 
 /// Выбирает запись реестра для движка. Для Whisper в реестре несколько моделей
@@ -265,16 +515,145 @@ fn resolve_active_model_path(cfg: &CoreConfig, transcriber_type: &str) -> Option
 /// совпадает с именем файла в config-пути, иначе валидация может ошибочно посчитать
 /// Tiny-файл (~75 МБ) повреждённым по порогу Small (~400 МБ) или наоборот. Для
 /// остальных движков — одна модель на тип. Чистая функция — тестируема без диска.
-fn select_registry_model(
-    transcriber_type: &str,
-    filename: &str,
-) -> Option<&'static arcanaglyph_core::transcription_models::SpeechModelInfo> {
+fn select_registry_model(transcriber_type: &str, filename: &str) -> Option<&'static SpeechModelInfo> {
     use arcanaglyph_core::transcription_models;
     if transcriber_type == "whisper" && !filename.is_empty() {
         transcription_models::find_by_type_and_filename(transcriber_type, filename)
     } else {
         transcription_models::find_by_transcriber_type(transcriber_type)
     }
+}
+
+/// Планирует подготовку активной модели: `None` — неизвестный тип движка.
+///
+/// Правила:
+/// 1. Валидный путь из конфига — используем как есть (даже вне `models_base_dir`).
+/// 2. Путь из конфига невалиден/отсутствует, но модель с тем же
+///    `default_filename` лежит в текущем `models_base_dir` и валидна — используем её
+///    и перебазируем путь в конфиге (не скачиваем дефолтную модель).
+/// 3. Модели нет ни там, ни там — скачиваем активную модель в корректный текущий
+///    каталог `models_base_dir/<default_filename>`, а не в чужой/устаревший путь.
+fn plan_active_model(cfg: &CoreConfig, transcriber_type: &str) -> Option<ActiveModelPlan> {
+    let config_path = config_model_path(cfg, transcriber_type)?.to_path_buf();
+    let filename = config_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let model = select_registry_model(transcriber_type, filename);
+    let min_size = model.and_then(|m| m.expected_min_size_bytes);
+
+    if is_model_installed(&config_path, transcriber_type, min_size) {
+        return Some(ActiveModelPlan {
+            model,
+            path: config_path.clone(),
+            config_path,
+            installed: true,
+            rebased: false,
+        });
+    }
+
+    if let Some(m) = model {
+        let candidate = cfg.models_base_dir.join(m.default_filename);
+        if candidate != config_path && is_model_installed(&candidate, transcriber_type, min_size) {
+            return Some(ActiveModelPlan {
+                model,
+                path: candidate,
+                config_path,
+                installed: true,
+                rebased: true,
+            });
+        }
+        return Some(ActiveModelPlan {
+            model,
+            path: candidate.clone(),
+            config_path: config_path.clone(),
+            installed: false,
+            rebased: candidate != config_path,
+        });
+    }
+
+    // Известный тип, но модели в реестре нет (например feature выключена).
+    Some(ActiveModelPlan {
+        model: None,
+        path: config_path.clone(),
+        config_path,
+        installed: false,
+        rebased: false,
+    })
+}
+
+/// Сохраняет перебазированный путь модели в БД-конфиг. Читает конфиг заново,
+/// чтобы не перенести в БД временные runtime-изменения (например engine-fallback
+/// по transcriber'у).
+fn persist_rebased_model_path(transcriber_type: &str, new_path: &std::path::Path) {
+    let Ok(mut stored) = CoreConfig::load() else {
+        tracing::warn!("Не удалось перечитать конфиг для перебазирования пути модели");
+        return;
+    };
+    let Some(field) = config_model_path_mut(&mut stored, transcriber_type) else {
+        return;
+    };
+    if field == new_path {
+        return;
+    }
+    *field = new_path.to_path_buf();
+    match stored.save() {
+        Ok(()) => tracing::info!(
+            "Путь модели '{}' перебазирован в конфиге: {}",
+            transcriber_type,
+            new_path.display()
+        ),
+        Err(e) => tracing::warn!(
+            "Не удалось сохранить перебазированный путь модели '{}' в конфиге: {}",
+            transcriber_type,
+            e
+        ),
+    }
+}
+
+/// Эмитит `download://complete` best-effort. `pub(crate)` — используется и
+/// сценарием переключения по рекомендации (`models::recommendation`).
+pub(crate) fn emit_download_complete<R: tauri::Runtime>(app: &tauri::AppHandle<R>, model_id: &str) {
+    use tauri::Emitter;
+    let _ = app.emit("download://complete", serde_json::json!({ "model_id": model_id }));
+}
+
+/// Скачивает модель реестра в `model_dir` (главный файл + extras, zip-распаковка).
+/// Удаляет повреждённый главный файл перед перекачкой. `pub(crate)` — общий путь
+/// для `ensure_active_model` и переключения по рекомендации модели.
+pub(crate) async fn download_registry_model<R: tauri::Runtime>(
+    model: &'static SpeechModelInfo,
+    model_dir: &std::path::Path,
+    app: &tauri::AppHandle<R>,
+) -> Result<(), DownloadError> {
+    let min_size = model.expected_min_size_bytes;
+    let main_dest = prepare_main_dest(model.transcriber_type, model_dir, model).await;
+    remove_corrupted_main_file(&main_dest, min_size).await;
+    let extras = model.extra_files.unwrap_or(&[]);
+    let ctx = DownloadCtx {
+        app,
+        model_id: model.id,
+        total_files: 1 + extras.len(),
+    };
+    let spec = ModelDownloadSpec {
+        url: model.download_url,
+        main_dest: &main_dest,
+        model_dir,
+        extras,
+        min_size,
+    };
+    download_model_files(&ctx, &spec).await
+}
+
+/// Ограниченный fallback моделей: ТОЛЬКО при постоянной недоступности
+/// (`PermanentUnavailable`, HTTP 404/410) и ТОЛЬКО для явной пары из
+/// `transcription_models::MODEL_FALLBACK_PAIRS` (GigaAM v3 RNN-T ↔ CTC).
+/// При сетевой ошибке возвращает `None` — другой URL/модель не пробуем.
+fn fallback_model_for(model: &'static SpeechModelInfo, err: &DownloadError) -> Option<&'static SpeechModelInfo> {
+    if err.kind != ModelDownloadErrorKind::PermanentUnavailable {
+        return None;
+    }
+    let fallback_id = arcanaglyph_core::transcription_models::fallback_model_id(model.id)?;
+    // `find` ищет только среди доступных в текущей сборке моделей (на macOS —
+    // только GigaAM), недоступную замену не предлагаем.
+    arcanaglyph_core::transcription_models::find(fallback_id)
 }
 
 /// Вычисляет путь к главному файлу модели и (для не-Whisper движков) создаёт
@@ -332,35 +711,47 @@ pub(crate) struct ModelDownloadSpec<'a> {
     pub min_size: Option<u64>,
 }
 
-/// Скачивает главный файл модели (со skip'ом уже валидного zip), при необходимости
-/// распаковывает zip и докачивает extra-файлы. Прогресс/распаковка эмитятся внутри
-/// `download_file` / `extract_zip_into_model_dir`. Единый источник для `ensure_active_model`
-/// (типовой путь: url/id/extras берутся из реестра) и `registry::download_model` (ручная
-/// загрузка из UI, где url приходит параметром и модели может не быть в реестре).
+/// Скачивает главный файл модели (со skip'ом уже валидного главного файла и zip),
+/// при необходимости распаковывает zip и докачивает extra-файлы. Прогресс/распаковка
+/// эмитятся внутри `download_file` / `extract_zip_into_model_dir`. Единый источник
+/// для `ensure_active_model` (типовой путь: url/id/extras берутся из реестра) и
+/// `registry::download_model` (ручная загрузка из UI, где url приходит параметром и
+/// модели может не быть в реестре).
 pub(crate) async fn download_model_files<R: tauri::Runtime>(
     ctx: &DownloadCtx<'_, R>,
     spec: &ModelDownloadSpec<'_>,
-) -> Result<(), String> {
-    // Тот же skip как в download_model: если zip уже скачан и валиден по размеру,
-    // не перекачиваем 1.8 ГБ ради повторной попытки распаковки.
-    let zip_meta = tokio::fs::metadata(spec.main_dest).await;
-    let zip_already_downloaded = spec.main_dest.extension().and_then(|s| s.to_str()) == Some("zip")
-        && match (spec.min_size, zip_meta) {
-            (Some(min), Ok(m)) if m.is_file() => m.len() >= min,
-            _ => false,
-        };
-    if zip_already_downloaded {
+) -> Result<(), DownloadError> {
+    let is_zip = spec.main_dest.extension().and_then(|s| s.to_str()) == Some("zip");
+    // Skip: если главный файл уже на диске и проходит порог размера (для zip —
+    // чтобы не перекачивать 1.8 ГБ ради повторной распаковки; для обычного файла —
+    // чтобы не перекачивать 250 МБ при докачке extra-файлов после сбоя).
+    let main_meta = tokio::fs::metadata(spec.main_dest).await;
+    let main_already_valid = match main_meta {
+        Ok(m) if m.is_file() => match spec.min_size {
+            Some(min) => m.len() >= min,
+            None => m.len() > 0,
+        },
+        _ => false,
+    };
+    if main_already_valid {
         tracing::info!(
-            "zip-архив {} уже на диске и валидного размера — пропускаем загрузку",
-            spec.main_dest.display()
+            "Главный файл {} уже на диске и валиден по размеру — пропускаем загрузку{}",
+            spec.main_dest.display(),
+            if is_zip {
+                " (zip будет распакован)"
+            } else {
+                ""
+            }
         );
     } else {
         download_file(ctx, spec.url, spec.main_dest, 0, spec.min_size).await?;
     }
     // Если основной файл — .zip-архив, распаковываем сразу после скачивания.
     // Сейчас касается только Vosk; для будущих архивных моделей сработает автоматом.
-    if spec.main_dest.extension().and_then(|s| s.to_str()) == Some("zip") {
-        extract_zip_into_model_dir(spec.main_dest, spec.model_dir, ctx.model_id, ctx.app).await?;
+    if is_zip {
+        extract_zip_into_model_dir(spec.main_dest, spec.model_dir, ctx.model_id, ctx.app)
+            .await
+            .map_err(|detail| DownloadError::from_text("Не удалось распаковать архив модели", detail))?;
     }
     for (idx, (extra_url, rel)) in spec.extras.iter().enumerate() {
         let extra_dest = spec.model_dir.join(rel);
@@ -372,388 +763,121 @@ pub(crate) async fn download_model_files<R: tauri::Runtime>(
 
 /// Проверяет наличие модели для активного транскрайбера и при необходимости
 /// скачивает её через `download_file()`. Прогресс эмитится через `download://progress`,
-/// после завершения — `download://complete`. Возвращает Ok(()) когда модель установлена
-/// (включая случай, когда она уже была на диске).
+/// после завершения — `download://complete`. Возвращает [`PreparedActiveModel`] с
+/// фактическим движком/путём (после перебазирования в текущий `models_base_dir` и,
+/// при постоянной недоступности 404/410, ограниченного fallback'а GigaAM-пары).
+///
+/// Учитывает уже установленную модель из настроек: если путь из скопированного
+/// конфига устарел/не существует, но валидная модель с тем же `default_filename`
+/// лежит в текущем `cfg.models_base_dir`, используется она (без скачивания дефолтной).
+/// Если модели нет ни там, ни там — скачивание идёт в текущий `models_base_dir`, а не
+/// в чужой/устаревший путь.
 ///
 /// Защита от прерванного скачивания: если файл существует, но меньше
 /// `model.expected_min_size_bytes` — он считается повреждённым и удаляется
 /// перед перекачиванием. Это лечит ситуацию, когда `make run` был оборван и
 /// `whisper_model_load` падает с «expected N tensors, got 5».
-pub async fn ensure_active_model(transcriber_type: &str, app: &tauri::AppHandle) -> Result<(), String> {
-    use tauri::Emitter;
-
-    let cfg = CoreConfig::load().map_err(|e| e.to_string())?;
-    let Some(path) = resolve_active_model_path(&cfg, transcriber_type) else {
-        return Ok(()); // unknown тип — пусть engine create вернёт нормальную ошибку
+pub(crate) async fn ensure_active_model(
+    transcriber_type: &str,
+    app: &tauri::AppHandle,
+    cfg: &CoreConfig,
+) -> Result<PreparedActiveModel, DownloadError> {
+    let Some(plan) = plan_active_model(cfg, transcriber_type) else {
+        // Неизвестный тип движка — пусть ArcanaEngine::new вернёт нормальную ошибку.
+        return Ok(PreparedActiveModel {
+            transcriber: transcriber_type.to_string(),
+            path: std::path::PathBuf::new(),
+            model_fallback: None,
+        });
     };
 
-    let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let model = select_registry_model(transcriber_type, filename);
-    let min_size = model.and_then(|m| m.expected_min_size_bytes);
-
-    if is_model_installed(&path, transcriber_type, min_size) {
-        return Ok(()); // модель уже на месте и валидна
+    if plan.installed {
+        if plan.rebased {
+            tracing::info!(
+                "Модель '{}' найдена в текущем каталоге моделей — перебазирую путь: {} → {}",
+                transcriber_type,
+                plan.config_path.display(),
+                plan.path.display()
+            );
+            persist_rebased_model_path(transcriber_type, &plan.path);
+        }
+        return Ok(PreparedActiveModel {
+            transcriber: transcriber_type.to_string(),
+            path: plan.path,
+            model_fallback: None,
+        });
     }
 
-    let model = model.ok_or_else(|| format!("В реестре нет модели для движка '{}'", transcriber_type))?;
+    let Some(model) = plan.model else {
+        return Err(DownloadError::other(
+            format!("В реестре нет модели для движка '{}'", transcriber_type),
+            format!("select_registry_model({transcriber_type}, ..) = None"),
+        ));
+    };
+
     tracing::info!(
-        "Модель для '{}' не найдена локально или повреждена — скачиваю '{}' ({})",
+        "Модель для '{}' не найдена локально или повреждена — скачиваю '{}' ({}) в {}",
         transcriber_type,
         model.display_name,
-        model.size
+        model.size,
+        plan.path.display()
     );
 
-    let main_dest = prepare_main_dest(transcriber_type, &path, model).await;
-    remove_corrupted_main_file(&main_dest, min_size).await;
-
-    let ctx = DownloadCtx {
-        app,
-        model_id: model.id,
-        total_files: 1 + model.extra_files.unwrap_or(&[]).len(),
-    };
-    let spec = ModelDownloadSpec {
-        url: model.download_url,
-        main_dest: &main_dest,
-        model_dir: &path,
-        extras: model.extra_files.unwrap_or(&[]),
-        min_size,
-    };
-    download_model_files(&ctx, &spec).await?;
-
-    // UI-уведомление best-effort: результат команды уже вернётся вызывающему.
-    let _ = app.emit("download://complete", serde_json::json!({ "model_id": model.id }));
-    tracing::info!("Модель '{}' успешно установлена", model.display_name);
-    Ok(())
+    match download_registry_model(model, &plan.path, app).await {
+        Ok(()) => {
+            // UI-уведомление best-effort: результат команды уже вернётся вызывающему.
+            emit_download_complete(app, model.id);
+            if plan.rebased {
+                persist_rebased_model_path(model.transcriber_type, &plan.path);
+            }
+            tracing::info!("Модель '{}' успешно установлена", model.display_name);
+            Ok(PreparedActiveModel {
+                transcriber: model.transcriber_type.to_string(),
+                path: plan.path,
+                model_fallback: None,
+            })
+        }
+        Err(err) => {
+            let Some(fallback) = fallback_model_for(model, &err) else {
+                return Err(err);
+            };
+            tracing::warn!(
+                "Модель '{}' постоянно недоступна ({:?}) — ограниченный fallback на '{}' (конфиг пользователя не меняем)",
+                model.id,
+                err.kind,
+                fallback.id
+            );
+            let fb_path = cfg.models_base_dir.join(fallback.default_filename);
+            let fb_min = fallback.expected_min_size_bytes;
+            if is_model_installed(&fb_path, fallback.transcriber_type, fb_min) {
+                tracing::info!(
+                    "Fallback-модель '{}' уже установлена в {} — скачивание не требуется",
+                    fallback.id,
+                    fb_path.display()
+                );
+            } else {
+                download_registry_model(fallback, &fb_path, app)
+                    .await
+                    .inspect_err(|fb_err| {
+                        tracing::error!(
+                            "Ограниченный fallback на '{}' тоже не удался ({:?}): {}",
+                            fallback.id,
+                            fb_err.kind,
+                            fb_err.detail
+                        );
+                    })?;
+                emit_download_complete(app, fallback.id);
+                tracing::info!("Fallback-модель '{}' успешно установлена", fallback.display_name);
+            }
+            Ok(PreparedActiveModel {
+                transcriber: fallback.transcriber_type.to_string(),
+                path: fb_path,
+                model_fallback: Some((model.id.to_string(), fallback.id.to_string())),
+            })
+        }
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use arcanaglyph_core::transcription_models;
-    use std::path::PathBuf;
-    use tauri::test::{MockRuntime, mock_app};
-
-    /// Хендл приложения на MockRuntime: функциям нужен `AppHandle` для `Emitter`,
-    /// но не живое окно и не дисплей. `App` держим живым рядом с хендлом.
-    fn mock_handle() -> (tauri::App<MockRuntime>, tauri::AppHandle<MockRuntime>) {
-        let app = mock_app();
-        let handle = app.handle().clone();
-        (app, handle)
-    }
-
-    /// Одноразовый локальный HTTP-сервер на 127.0.0.1: отдаёт `body` на каждый
-    /// из `requests` запросов и закрывает соединение. Внешняя сеть не нужна.
-    fn serve_http(body: Vec<u8>, requests: usize) -> (String, std::thread::JoinHandle<()>) {
-        use std::io::{Read, Write};
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local http");
-        let addr = listener.local_addr().expect("local addr");
-        let worker = std::thread::spawn(move || {
-            for _ in 0..requests {
-                let (mut stream, _) = listener.accept().expect("accept");
-                // Дочитываем заголовки запроса до пустой строки, затем отвечаем.
-                let mut head = Vec::new();
-                let mut buf = [0u8; 1024];
-                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                    let n = stream.read(&mut buf).expect("read request");
-                    if n == 0 {
-                        break;
-                    }
-                    head.extend_from_slice(&buf[..n]);
-                }
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                stream.write_all(head.as_bytes()).expect("write head");
-                stream.write_all(&body).expect("write body");
-                stream.flush().expect("flush");
-            }
-        });
-        (format!("http://{}/model.bin", addr), worker)
-    }
-
-    /// Собирает zip-архив из пар `(путь внутри архива, содержимое)`.
-    fn write_zip(path: &std::path::Path, entries: &[(&str, &[u8])]) {
-        use std::io::Write;
-        use zip::write::SimpleFileOptions;
-
-        let file = std::fs::File::create(path).expect("create zip");
-        let mut zip = zip::ZipWriter::new(file);
-        for (name, data) in entries {
-            zip.start_file(*name, SimpleFileOptions::default())
-                .expect("start zip file");
-            zip.write_all(data).expect("write zip entry");
-        }
-        zip.finish().expect("finish zip");
-    }
-
-    #[test]
-    fn resolve_active_model_path_maps_each_engine() {
-        let cfg = CoreConfig {
-            model_path: PathBuf::from("/m/vosk"),
-            whisper_model_path: PathBuf::from("/m/whisper.bin"),
-            gigaam_model_path: PathBuf::from("/m/gigaam"),
-            gigaam_rnnt_model_path: PathBuf::from("/m/rnnt"),
-            qwen3asr_model_path: PathBuf::from("/m/qwen"),
-            ..Default::default()
-        };
-        assert_eq!(resolve_active_model_path(&cfg, "vosk"), Some(PathBuf::from("/m/vosk")));
-        assert_eq!(
-            resolve_active_model_path(&cfg, "whisper"),
-            Some(PathBuf::from("/m/whisper.bin"))
-        );
-        assert_eq!(
-            resolve_active_model_path(&cfg, "gigaam"),
-            Some(PathBuf::from("/m/gigaam"))
-        );
-        assert_eq!(
-            resolve_active_model_path(&cfg, "gigaam-rnnt"),
-            Some(PathBuf::from("/m/rnnt"))
-        );
-        assert_eq!(
-            resolve_active_model_path(&cfg, "qwen3asr"),
-            Some(PathBuf::from("/m/qwen"))
-        );
-    }
-
-    #[test]
-    fn resolve_active_model_path_unknown_is_none() {
-        assert_eq!(
-            resolve_active_model_path(&CoreConfig::default(), "totally-unknown"),
-            None
-        );
-    }
-
-    #[test]
-    fn select_registry_model_non_whisper_by_type() {
-        // Не-Whisper: одна модель на тип, filename игнорируется.
-        let m = select_registry_model("gigaam", "");
-        assert!(m.is_some(), "gigaam модель должна быть в реестре");
-        assert_eq!(m.unwrap().transcriber_type, "gigaam");
-    }
-
-    // Whisper-модели за cargo-feature — в тестовой сборке их может не быть в реестре,
-    // поэтому проверяем не наличие модели, а КОРРЕКТНОСТЬ ДЕЛЕГАЦИИ (какую ветку выбирает
-    // select_registry_model). Инвариант держится и когда обе стороны дают None.
-    #[test]
-    fn select_registry_model_whisper_with_filename_delegates_by_file() {
-        let expected = transcription_models::find_by_type_and_filename("whisper", "ggml-large-v3-turbo.bin");
-        let got = select_registry_model("whisper", "ggml-large-v3-turbo.bin");
-        assert_eq!(got.map(|m| m.id), expected.map(|m| m.id));
-    }
-
-    #[test]
-    fn select_registry_model_whisper_empty_filename_delegates_by_type() {
-        let expected = transcription_models::find_by_transcriber_type("whisper");
-        let got = select_registry_model("whisper", "");
-        assert_eq!(got.map(|m| m.id), expected.map(|m| m.id));
-    }
-
-    #[test]
-    fn select_registry_model_unknown_is_none() {
-        assert!(select_registry_model("totally-unknown", "").is_none());
-    }
-
-    #[tokio::test]
-    async fn download_file_saves_body_and_drops_partial() {
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("nested/model.bin");
-        let body = b"model-bytes".to_vec();
-        let (url, server) = serve_http(body.clone(), 1);
-        let (_app, handle) = mock_handle();
-        let ctx = DownloadCtx {
-            app: &handle,
-            model_id: "test-model",
-            total_files: 1,
-        };
-
-        download_file(&ctx, &url, &dest, 0, Some(body.len() as u64))
-            .await
-            .unwrap();
-
-        assert_eq!(std::fs::read(&dest).unwrap(), body);
-        assert!(!dir.path().join("nested/model.bin.partial").exists());
-        server.join().unwrap();
-    }
-
-    #[tokio::test]
-    async fn download_file_min_size_mismatch_keeps_partial_and_no_dest() {
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("model.bin");
-        let (url, server) = serve_http(b"short".to_vec(), 1);
-        let (_app, handle) = mock_handle();
-        let ctx = DownloadCtx {
-            app: &handle,
-            model_id: "m",
-            total_files: 1,
-        };
-
-        let err = download_file(&ctx, &url, &dest, 0, Some(1000)).await.unwrap_err();
-
-        assert!(err.contains("ожидалось не меньше"), "err: {err}");
-        assert!(!dest.exists(), "обрезанный файл не должен появиться под целевым именем");
-        assert!(dir.path().join("model.bin.partial").exists());
-        server.join().unwrap();
-    }
-
-    #[tokio::test]
-    async fn download_file_unreachable_url_reports_request_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_app, handle) = mock_handle();
-        let ctx = DownloadCtx {
-            app: &handle,
-            model_id: "m",
-            total_files: 1,
-        };
-
-        let err = download_file(&ctx, "http://127.0.0.1:1/model.bin", &dir.path().join("m.bin"), 0, None)
-            .await
-            .unwrap_err();
-
-        assert!(err.contains("Ошибка запроса"), "err: {err}");
-    }
-
-    #[tokio::test]
-    async fn extract_zip_into_model_dir_extracts_and_removes_archive() {
-        let dir = tempfile::tempdir().unwrap();
-        let expected_dir = dir.path().join("vosk-model-test");
-        std::fs::create_dir_all(&expected_dir).unwrap();
-        let zip_path = expected_dir.join("vosk-model-test.zip");
-        write_zip(
-            &zip_path,
-            &[
-                ("vosk-model-test/conf/model.conf", b"cfg"),
-                ("vosk-model-test/am/final.mdl", b"am"),
-            ],
-        );
-        let (_app, handle) = mock_handle();
-
-        extract_zip_into_model_dir(&zip_path, &expected_dir, "vosk-model-test", &handle)
-            .await
-            .unwrap();
-
-        assert_eq!(std::fs::read(expected_dir.join("conf/model.conf")).unwrap(), b"cfg");
-        assert!(expected_dir.join("am/final.mdl").exists());
-        assert!(!zip_path.exists(), "архив удаляется после успешной распаковки");
-    }
-
-    #[tokio::test]
-    async fn extract_zip_into_model_dir_without_conf_cleans_artifacts_and_keeps_zip() {
-        let dir = tempfile::tempdir().unwrap();
-        let expected_dir = dir.path().join("vosk-model-broken");
-        std::fs::create_dir_all(&expected_dir).unwrap();
-        let zip_path = expected_dir.join("vosk-model-broken.zip");
-        write_zip(&zip_path, &[("vosk-model-broken/am/final.mdl", b"am")]);
-        let (_app, handle) = mock_handle();
-
-        let err = extract_zip_into_model_dir(&zip_path, &expected_dir, "vosk-model-broken", &handle)
-            .await
-            .unwrap_err();
-
-        assert!(err.contains("нет"), "err: {err}");
-        assert!(zip_path.exists(), "архив сохраняется для retry без перекачки");
-        assert!(!expected_dir.join("am").exists(), "частично распакованное удаляется");
-    }
-
-    #[tokio::test]
-    async fn download_model_files_downloads_main_and_extras() {
-        let dir = tempfile::tempdir().unwrap();
-        let model_dir = dir.path().join("model");
-        std::fs::create_dir_all(&model_dir).unwrap();
-        let main_dest = model_dir.join("main.bin");
-        let body = b"main".to_vec();
-        // Два запроса: главный файл + один extra.
-        let (url, server) = serve_http(body.clone(), 2);
-        let (_app, handle) = mock_handle();
-        let ctx = DownloadCtx {
-            app: &handle,
-            model_id: "m",
-            total_files: 2,
-        };
-        let extras: &[(&str, &str)] = &[(&url, "extra/extra.txt")];
-        let spec = ModelDownloadSpec {
-            url: &url,
-            main_dest: &main_dest,
-            model_dir: &model_dir,
-            extras,
-            min_size: None,
-        };
-
-        download_model_files(&ctx, &spec).await.unwrap();
-
-        assert_eq!(std::fs::read(&main_dest).unwrap(), body);
-        assert_eq!(std::fs::read(model_dir.join("extra/extra.txt")).unwrap(), body);
-        server.join().unwrap();
-    }
-
-    #[tokio::test]
-    async fn download_model_files_skips_valid_zip_and_extracts() {
-        let dir = tempfile::tempdir().unwrap();
-        let model_dir = dir.path().join("vosk-model-cached");
-        std::fs::create_dir_all(&model_dir).unwrap();
-        let zip_path = model_dir.join("vosk-model-cached.zip");
-        write_zip(&zip_path, &[("vosk-model-cached/conf/model.conf", b"cfg")]);
-        let (_app, handle) = mock_handle();
-        let ctx = DownloadCtx {
-            app: &handle,
-            model_id: "m",
-            total_files: 1,
-        };
-        let spec = ModelDownloadSpec {
-            // URL заведомо недоступен: валидный zip на диске обязан исключить скачивание.
-            url: "http://127.0.0.1:1/never",
-            main_dest: &zip_path,
-            model_dir: &model_dir,
-            extras: &[],
-            min_size: Some(1),
-        };
-
-        download_model_files(&ctx, &spec).await.unwrap();
-
-        assert!(model_dir.join("conf/model.conf").exists());
-        assert!(!zip_path.exists());
-    }
-
-    #[tokio::test]
-    async fn prepare_main_dest_whisper_is_the_file_path_itself() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ggml.bin");
-        let model = transcription_models::find_by_transcriber_type("whisper")
-            .or_else(|| transcription_models::find_by_transcriber_type("gigaam"))
-            .expect("в реестре есть хотя бы одна модель");
-
-        let got = prepare_main_dest("whisper", &path, model).await;
-
-        assert_eq!(got, path);
-    }
-
-    #[tokio::test]
-    async fn prepare_main_dest_engine_dir_uses_url_filename_and_creates_dir() {
-        let dir = tempfile::tempdir().unwrap();
-        let model_dir = dir.path().join("gigaam");
-        let model = transcription_models::find_by_transcriber_type("gigaam").expect("gigaam модель в реестре");
-
-        let got = prepare_main_dest("gigaam", &model_dir, model).await;
-
-        let expected_name = model.download_url.rsplit('/').next().unwrap();
-        assert_eq!(got, model_dir.join(expected_name));
-        assert!(model_dir.is_dir(), "директория модели должна быть создана");
-    }
-
-    #[tokio::test]
-    async fn remove_corrupted_main_file_removes_only_too_small() {
-        let dir = tempfile::tempdir().unwrap();
-        let small = dir.path().join("small.bin");
-        std::fs::write(&small, vec![0u8; 3]).unwrap();
-        let big = dir.path().join("big.bin");
-        std::fs::write(&big, vec![0u8; 10]).unwrap();
-
-        remove_corrupted_main_file(&small, Some(10)).await;
-        remove_corrupted_main_file(&big, Some(10)).await;
-        remove_corrupted_main_file(&dir.path().join("missing.bin"), Some(10)).await;
-
-        assert!(!small.exists(), "повреждённый (меньше порога) удалён");
-        assert!(big.exists(), "файл валидного размера не тронут");
-    }
-}
+#[path = "download_tests.rs"]
+mod tests;

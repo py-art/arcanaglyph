@@ -16,6 +16,8 @@ use super::SpeechModelInfo;
 pub static MODEL: SpeechModelInfo = SpeechModelInfo {
     id: "whisper-tiny",
     display_name: "Whisper Tiny",
+    provider: "OpenAI",
+    family: "whisper",
     transcriber_type: "whisper",
     default_filename: "ggml-tiny.bin",
     description: "Самая быстрая модель Whisper. Подходит для слабых CPU без AVX, где GigaAM невозможен.",

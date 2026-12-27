@@ -113,10 +113,32 @@
         background: #1a1b26;
         border-radius: 1px;
       }
+
+      /* === Режим подсказки «движок не готов» === */
+      .notice {
+        display: none;
+        width: 100%;
+        font-size: 0.62rem;
+        line-height: 1.2;
+        text-align: center;
+        color: #7aa2f7;
+        word-break: break-word;
+      }
+      .widget.notice-mode {
+        padding: 0 10px;
+      }
+      .widget.notice-mode > .rec-dot,
+      .widget.notice-mode > .timer,
+      .widget.notice-mode > .level-bar,
+      .widget.notice-mode > .controls {
+        display: none;
+      }
+      .widget.notice-mode .notice { display: block; }
+      .widget.notice-mode[data-notice-state="error"] .notice { color: #f7768e; }
     </style>
   </head>
   <body>
-    <div class="widget">
+    <div class="widget" id="widget">
       <div class="rec-dot" id="rec-dot"></div>
       <div class="timer" id="timer">00:00.00</div>
       <div class="level-bar">
@@ -130,6 +152,7 @@
           <div class="stop-icon"></div>
         </button>
       </div>
+      <div class="notice" id="notice"></div>
     </div>
 
     <script>
@@ -148,10 +171,51 @@
       const pauseBtn  = document.getElementById('pause-btn');
       const stopBtn   = document.getElementById('stop-btn');
       const recDot    = document.getElementById('rec-dot');
+      const widgetEl  = document.getElementById('widget');
+      const noticeEl  = document.getElementById('notice');
 
       let timerId = null;
       let levelId = null;
       let timerMs = 0;
+      let noticeTimer = null;
+      const NOTICE_HIDE_MS = 4000;
+
+      function hideWidgetWindow() {
+        try {
+          const result = getCurrentWindow().hide();
+          if (result && typeof result.catch === 'function') result.catch(() => {});
+        } catch (e) {
+          // Косметика: окно виджета уже могло быть скрыто/закрыто.
+        }
+      }
+
+      // Возврат из компактной подсказки к обычному виду виджета записи.
+      function exitNoticeMode() {
+        if (noticeTimer) {
+          clearTimeout(noticeTimer);
+          noticeTimer = null;
+        }
+        widgetEl.classList.remove('notice-mode');
+        delete widgetEl.dataset.noticeState;
+        noticeEl.textContent = '';
+      }
+
+      // Подсказка при попытке записи без готового движка: скрываем индикаторы
+      // записи, показываем короткий текст и прячем окно через 4 секунды.
+      function showNotice(state) {
+        if (noticeTimer) clearTimeout(noticeTimer);
+        const isError = state === 'error';
+        widgetEl.classList.add('notice-mode');
+        widgetEl.dataset.noticeState = isError ? 'error' : 'loading';
+        noticeEl.textContent = i18n.t(
+          isError ? 'widget.not_ready_error' : 'widget.not_ready_loading',
+        );
+        noticeTimer = setTimeout(() => {
+          noticeTimer = null;
+          exitNoticeMode();
+          hideWidgetWindow();
+        }, NOTICE_HIDE_MS);
+      }
 
       function fmt(ms) {
         const s = Math.floor(ms / 1000);
@@ -190,12 +254,19 @@
 
       // === События engine ===
 
+      listen('engine://not-ready', (ev) => {
+        const state = ev && ev.payload ? ev.payload.state : 'loading';
+        showNotice(state);
+      });
+
       listen('engine://recording-started', () => {
+        exitNoticeMode();
         resetPauseBtn();
         startPolling();
       });
 
       listen('engine://recording-paused', () => {
+        exitNoticeMode();
         stopPolling();
         pauseBtn.innerHTML = '<svg viewBox="0 0 24 24"><polygon points="6,4 20,12 6,20"/></svg>';
         pauseBtn.classList.add('resume');
@@ -205,6 +276,7 @@
       });
 
       listen('engine://recording-resumed', () => {
+        exitNoticeMode();
         resetPauseBtn();
         timerId = setInterval(() => { timerMs += 70; timerEl.textContent = fmt(timerMs); }, 70);
         levelId = setInterval(async () => {
@@ -214,10 +286,12 @@
       });
 
       listen('engine://transcribing', () => {
+        exitNoticeMode();
         stopPolling();
       });
 
       listen('engine://finished-processing', () => {
+        exitNoticeMode();
         stopPolling();
         resetPauseBtn();
         timerMs = 0;

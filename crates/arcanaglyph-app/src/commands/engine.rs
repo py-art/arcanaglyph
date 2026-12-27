@@ -5,6 +5,8 @@
 // до загрузки модели команды возвращают ошибку «Модель загружается...».
 
 use super::{EngineState, get_engine};
+use crate::setup::EngineStartupState;
+use crate::setup::engine_runtime::EngineStatusView;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -59,6 +61,38 @@ pub async fn is_paused(engine: tauri::State<'_, EngineState>) -> Result<bool, St
 #[tauri::command]
 pub fn is_model_loaded(engine: tauri::State<'_, EngineState>) -> bool {
     engine.get().is_some()
+}
+
+/// Tauri-команда: текущий статус запуска движка в JSON-контракте
+/// `{ "state": "loading" | "ready" | "error", "error"?: ApiError }`.
+/// Фронтенд запрашивает его при старте, чтобы не зависеть от пропущенного
+/// события `engine://model-loaded` / `engine://error`.
+#[tauri::command]
+pub fn get_engine_status(
+    engine: tauri::State<'_, EngineState>,
+    startup: tauri::State<'_, Arc<EngineStartupState>>,
+) -> EngineStatusView {
+    if engine.get().is_some() {
+        return EngineStatusView {
+            state: "ready",
+            error: None,
+        };
+    }
+    startup.status_view()
+}
+
+/// Tauri-команда: идемпотентный повторный запуск движка после ошибки.
+/// Перечитывает актуальный конфиг (`CoreConfig::load()` + runtime-fallback),
+/// повторяет подготовку модели и создание engine. Если запуск уже идёт или
+/// движок готов — ничего повторно не запускает. Возвращает текущий статус
+/// (сразу после успешного старта попытки — `loading`).
+#[tauri::command]
+pub fn retry_engine_start(
+    app: tauri::AppHandle,
+    engine: tauri::State<'_, EngineState>,
+    startup: tauri::State<'_, Arc<EngineStartupState>>,
+) -> EngineStatusView {
+    crate::setup::engine_runtime::retry_engine_start(&app, engine.inner(), startup.inner())
 }
 
 /// Tauri-команда: получить список загруженных моделей + idle-секунды каждой.

@@ -51,6 +51,14 @@ pub fn build_transcriber(config: &CoreConfig, t_type: &TranscriberType) -> Resul
         TranscriberType::GigaAmRnnt => Ok(Box::new(crate::gigaam::transcriber_rnnt::GigaAmRnntTranscriber::new(
             &config.gigaam_rnnt_model_path,
         )?)),
+        #[cfg(any(feature = "gigaam", feature = "gigaam-system-ort"))]
+        TranscriberType::GigaAmV4Ctc => Ok(Box::new(crate::gigaam::transcriber::GigaAmTranscriber::new_v4_e2e(
+            &config.gigaam_v4_ctc_model_path,
+        )?)),
+        #[cfg(any(feature = "gigaam", feature = "gigaam-system-ort"))]
+        TranscriberType::GigaAmV4Rnnt => Ok(Box::new(
+            crate::gigaam::transcriber_rnnt::GigaAmRnntTranscriber::new_v4_e2e(&config.gigaam_v4_rnnt_model_path)?,
+        )),
         #[cfg(feature = "qwen3asr")]
         TranscriberType::Qwen3Asr => Ok(Box::new(crate::qwen3asr::transcriber::Qwen3AsrTranscriber::new(
             &config.qwen3asr_model_path,

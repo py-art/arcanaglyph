@@ -263,6 +263,105 @@
       .copy-btn svg { width: 13px; height: 13px; fill: #565f89; }
       .copy-btn.copied svg { fill: #9ece6a; }
 
+      /* === Ошибка запуска движка (модель не загружена) === */
+      .engine-error {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 0.55rem;
+        width: 90%;
+        max-width: 340px;
+        margin: 0.2rem 0 0.6rem;
+        padding: 0.65rem 0.8rem;
+        background: rgba(247, 118, 142, 0.08);
+        border: 1px solid rgba(247, 118, 142, 0.45);
+        border-radius: 8px;
+        text-align: center;
+      }
+      .engine-error__text {
+        font-size: 0.78rem;
+        line-height: 1.35;
+        color: #f7768e;
+        word-wrap: break-word;
+      }
+      .engine-error__retry {
+        padding: 0.4rem 0.9rem;
+        background: #7aa2f7;
+        color: #1a1b26;
+        border: none;
+        border-radius: 6px;
+        font-size: 0.8rem;
+        font-weight: 600;
+        cursor: pointer;
+        transition: background 0.15s, opacity 0.15s;
+      }
+      .engine-error__retry:hover:not(:disabled) { background: #89b4fa; }
+      .engine-error__retry:disabled { opacity: 0.6; cursor: default; }
+
+      /* === Рекомендация новой модели (компактный баннер, не модалка) === */
+      .model-rec {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 0.35rem;
+        width: 90%;
+        max-width: 340px;
+        margin: 0.2rem 0 0.6rem;
+        padding: 0.55rem 0.75rem;
+        background: rgba(122, 162, 247, 0.08);
+        border: 1px solid rgba(122, 162, 247, 0.4);
+        border-radius: 8px;
+        text-align: center;
+      }
+      .model-rec__title {
+        font-size: 0.8rem;
+        font-weight: 600;
+        color: #7aa2f7;
+        line-height: 1.3;
+        word-wrap: break-word;
+      }
+      .model-rec__detail {
+        font-size: 0.72rem;
+        color: #a9b1d6;
+        line-height: 1.35;
+        word-wrap: break-word;
+      }
+      .model-rec__error {
+        font-size: 0.72rem;
+        color: #f7768e;
+        line-height: 1.35;
+        word-wrap: break-word;
+      }
+      .model-rec__actions {
+        display: flex;
+        gap: 0.5rem;
+      }
+      .model-rec__apply {
+        padding: 0.35rem 0.85rem;
+        background: #7aa2f7;
+        color: #1a1b26;
+        border: none;
+        border-radius: 6px;
+        font-size: 0.78rem;
+        font-weight: 600;
+        cursor: pointer;
+        transition: background 0.15s, opacity 0.15s;
+      }
+      .model-rec__apply:hover:not(:disabled) { background: #89b4fa; }
+      .model-rec__apply:disabled { opacity: 0.6; cursor: default; }
+      .model-rec__dismiss {
+        padding: 0.35rem 0.75rem;
+        background: transparent;
+        color: #565f89;
+        border: 1px solid #292e42;
+        border-radius: 6px;
+        font-size: 0.78rem;
+        cursor: pointer;
+        transition: color 0.15s, border-color 0.15s, opacity 0.15s;
+      }
+      .model-rec__dismiss:hover:not(:disabled) { color: #c0caf5; border-color: #565f89; }
+      .model-rec__dismiss:disabled { opacity: 0.6; cursor: default; }
+
       /* === Ошибка === */
       #result.error {
         border-color: #f7768e;
@@ -1320,6 +1419,23 @@
     <p id="status" data-i18n="status.loading">Загрузка модели...</p>
     <p id="model-badge" class="model-badge"></p>
 
+    <!-- Ошибка запуска модели: сообщение + повтор загрузки (без модалки) -->
+    <div class="engine-error" id="engine-error" hidden>
+      <div class="engine-error__text" id="engine-error-text"></div>
+      <button class="engine-error__retry" id="engine-error-retry" data-i18n="engine_error.retry">Повторить загрузку</button>
+    </div>
+
+    <!-- Рекомендация новой модели: компактный баннер вместо модалки -->
+    <div class="model-rec" id="model-recommendation" hidden>
+      <div class="model-rec__title" id="model-rec-text"></div>
+      <div class="model-rec__detail" id="model-rec-detail"></div>
+      <div class="model-rec__error" id="model-rec-error" hidden></div>
+      <div class="model-rec__actions">
+        <button class="model-rec__apply" id="model-rec-apply" data-i18n="model_rec.apply">Переключиться</button>
+        <button class="model-rec__dismiss" id="model-rec-dismiss" data-i18n="model_rec.dismiss">Не сейчас</button>
+      </div>
+    </div>
+
     <!-- Результат (сразу под статусом) -->
     <div class="result-wrap" id="result-wrap">
       <div id="result"></div>
@@ -1472,14 +1588,16 @@
 
         <div class="setting-group">
           <label data-i18n="settings.transcriber">Движок транскрибации</label>
-          <div class="custom-select" id="s-transcriber" data-value="vosk">
+          <div class="custom-select" id="s-transcriber" data-value="gigaam-v4-rnnt">
             <div class="custom-select-trigger"></div>
             <div class="custom-select-options">
-              <div class="custom-select-option" data-value="gigaam-rnnt" data-i18n="settings.t_gigaam_rnnt">GigaAM v3 RNN-T — самый точный для русского</div>
+              <div class="custom-select-option" data-value="gigaam-v4-rnnt" data-i18n="settings.t_gigaam_v4_rnnt">GigaAM v4 RNN-T — по умолчанию, русский и английский</div>
+              <div class="custom-select-option" data-value="gigaam-rnnt" data-i18n="settings.t_gigaam_rnnt">GigaAM v3 RNN-T — предыдущая версия, русский</div>
               <div class="custom-select-option" data-value="vosk" data-i18n="settings.t_vosk">Vosk — быстрый, менее точный</div>
               <div class="custom-select-option" data-value="whisper-tiny" data-i18n="settings.t_whisper_tiny">Whisper Tiny — для слабых CPU</div>
               <div class="custom-select-option" data-value="whisper-large" data-i18n="settings.t_whisper_large">Whisper Large V3 Turbo — точнее, нужен AVX2</div>
-              <div class="custom-select-option" data-value="gigaam" data-i18n="settings.t_gigaam">GigaAM v3 CTC — точный, быстрее RNN-T</div>
+              <div class="custom-select-option" data-value="gigaam" data-i18n="settings.t_gigaam">GigaAM v3 CTC — предыдущая версия, быстрее RNN-T</div>
+              <div class="custom-select-option" data-value="gigaam-v4-ctc" data-i18n="settings.t_gigaam_v4_ctc">GigaAM v4 CTC — быстрее RNN-T, русский и английский</div>
               <div class="custom-select-option" data-value="qwen3asr" data-i18n="settings.t_qwen3asr">Qwen3-ASR — мультиязычный</div>
             </div>
           </div>
@@ -1500,6 +1618,14 @@
         <div class="setting-row">
           <label data-i18n="settings.preload_gigaam">Предзагрузка GigaAM CTC</label>
           <div class="toggle" id="s-preload-gigaam"></div>
+        </div>
+        <div class="setting-row">
+          <label data-i18n="settings.preload_gigaam_v4_rnnt">Предзагрузка GigaAM v4 RNN-T</label>
+          <div class="toggle" id="s-preload-gigaam-v4-rnnt"></div>
+        </div>
+        <div class="setting-row">
+          <label data-i18n="settings.preload_gigaam_v4_ctc">Предзагрузка GigaAM v4 CTC</label>
+          <div class="toggle" id="s-preload-gigaam-v4-ctc"></div>
         </div>
         <div class="setting-row" style="margin-bottom:0.5rem;">
           <label data-i18n="settings.preload_qwen3asr">Предзагрузка Qwen3-ASR</label>

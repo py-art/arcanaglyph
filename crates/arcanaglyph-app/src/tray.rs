@@ -73,6 +73,9 @@ pub fn create_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                     && let Some(engine) = engine_state.get()
                 {
                     engine.trigger();
+                } else {
+                    // Движок ещё не готов — показываем подсказку в виджете записи.
+                    crate::setup::engine_runtime::notify_engine_not_ready(app);
                 }
             }
             "quit" => {

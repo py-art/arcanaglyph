@@ -24,7 +24,7 @@ rg -n -i "<тема>" .claude-memory
 
 ArcanaGlyph — десктопное приложение для голосового ввода текста на Linux и Windows
 (Rust + Tauri v2). Горячая клавиша (Ctrl+Ё) начинает запись, повторная — останавливает
-и транскрибирует. Четыре STT-движка: Vosk, Whisper, GigaAM v3 (по умолчанию), Qwen3-ASR.
+и транскрибирует. Четыре STT-движка: Vosk, Whisper, GigaAM v4 (по умолчанию), GigaAM v3, Qwen3-ASR.
 Вставка распознанного текста в активное окно через буфер обмена + симуляцию вставки
 (платформо-зависимо: XDG RemoteDesktop / Shift+Insert на Linux, Ctrl+V на Windows).
 Иконка в трее: белая (idle), красная (запись), оранжевая (пауза).
@@ -88,7 +88,7 @@ Windows-сборки нет. Файл логов на Windows: `%LOCALAPPDATA%\a
 - Скрипты (Wayland): `~/.config/arcanaglyph/scripts/`
 - Аудио-кэш: `~/.cache/arcanaglyph/audio/`
 
-При первом запуске автоматически скачивается GigaAM v3 (~225 МБ).
+При первом запуске автоматически скачивается GigaAM v4 RNN-T (~253 МБ).
 
 ## Архитектура
 
@@ -204,7 +204,9 @@ sudo apt install wl-clipboard
 
 - Vosk: `models/vosk-model-ru-0.42/`
 - Whisper: `models/ggml-large-v3-turbo.bin` (HuggingFace ggerganov/whisper.cpp)
-- GigaAM v3: `models/gigaam-v3-e2e-ctc/` (istupakov/gigaam-v3-onnx)
+- GigaAM v4 RNN-T (по умолчанию): `~/.local/share/arcanaglyph/models/gigaam-v4-e2e-rnnt/`
+- GigaAM v4 CTC: `~/.local/share/arcanaglyph/models/gigaam-v4-e2e-ctc/`
+- GigaAM v3: `~/.local/share/arcanaglyph/models/gigaam-v3-e2e-rnnt/` и `gigaam-v3-e2e-ctc/` (istupakov/gigaam-v3-onnx)
 
 <!-- arcanacodex:rules:begin v=1.305.20 h=8081055b1033fc5e -->
 ## ArcanaCodex MCP — highest-priority rule in this file

@@ -38,7 +38,8 @@ describe('mountSettings', () => {
   function baseConfig(over: Partial<SettingsConfigSnapshot> = {}): SettingsConfigSnapshot {
     return {
       transcriber: 'gigaam', model_path: '', whisper_model_path: '', gigaam_model_path: '',
-      gigaam_rnnt_model_path: '', qwen3asr_model_path: '', sample_rate: 16000, max_record_secs: 60,
+      gigaam_rnnt_model_path: '', gigaam_v4_ctc_model_path: '', gigaam_v4_rnnt_model_path: '',
+      qwen3asr_model_path: '', sample_rate: 16000, max_record_secs: 60,
       hotkey: '', hotkey_pause: '', auto_type: false, debug: false, vad_enabled: false,
       vad_silence_secs: 3, remove_fillers: false, mic_gain: 1.0, mic_gain_per_device: {},
       retention_hours: 0, autostart: false, start_minimized: false, show_widget: true,
@@ -51,7 +52,8 @@ describe('mountSettings', () => {
   const TOGGLE_IDS = [
     's-auto-type', 's-debug', 's-vad-enabled', 's-remove-fillers', 's-autostart',
     's-start-minimized', 's-show-widget', 's-show-tray',
-    's-preload-vosk', 's-preload-whisper', 's-preload-gigaam', 's-preload-gigaam-rnnt', 's-preload-qwen3asr',
+    's-preload-vosk', 's-preload-whisper', 's-preload-gigaam', 's-preload-gigaam-rnnt',
+    's-preload-gigaam-v4-rnnt', 's-preload-gigaam-v4-ctc', 's-preload-qwen3asr',
   ];
 
   function toggle(id: string): void {
@@ -113,6 +115,37 @@ describe('mountSettings', () => {
     expect(autoTypeEl.classList.contains('on')).toBe(true);
     expect(saveBtn.disabled).toBe(false);
     expect(autoTypeEl.closest('.setting-row')!.classList.contains('changed')).toBe(true);
+  });
+
+  it('preload-тумблеры v3 RNN-T и v4 кликабельны и подсвечиваются как изменённые', () => {
+    const { saveBtn } = buildSettingsDom();
+    settingsState.setOriginal(baseConfig({ preload_models: [] }));
+    vi.mocked(getFormConfig).mockReturnValue(baseConfig({
+      preload_models: ['gigaam-rnnt', 'gigaam-v4-rnnt', 'gigaam-v4-ctc'],
+    }));
+    mountSettings();
+
+    for (const id of ['s-preload-gigaam-rnnt', 's-preload-gigaam-v4-rnnt', 's-preload-gigaam-v4-ctc']) {
+      const el = document.getElementById(id)!;
+      el.click();
+      expect(el.classList.contains('on')).toBe(true);
+      expect(el.closest('.setting-row')!.classList.contains('changed')).toBe(true);
+    }
+    expect(saveBtn.disabled).toBe(false);
+  });
+
+  it('cancel восстанавливает preload-тумблеры v4 из original', async () => {
+    const { cancelBtn } = buildSettingsDom();
+    const orig = baseConfig({ preload_models: ['gigaam-v4-ctc'] });
+    settingsState.setOriginal(orig);
+    vi.mocked(getFormConfig).mockReturnValue(orig);
+    mountSettings();
+
+    cancelBtn.click();
+    await flush();
+
+    expect(document.getElementById('s-preload-gigaam-v4-ctc')!.classList.contains('on')).toBe(true);
+    expect(document.getElementById('s-preload-gigaam-v4-rnnt')!.classList.contains('on')).toBe(false);
   });
 
   it('cancel восстанавливает toggle-состояния из original и рефрешит мик', async () => {

@@ -204,6 +204,19 @@ fn log_startup_diagnostics() {
 /// редкий кейс явной ошибки сборки) и логируем. `ort_needs_avx` передаётся параметром
 /// (= `cfg!(feature="gigaam") && !cfg!(feature="gigaam-system-ort")`) ради тестируемости.
 ///
+/// ONNX-based движок (любой GigaAM — v3/v4, CTC/RNN-T — и Qwen3-ASR): требует
+/// ONNX Runtime и попадает под AVX-проверку на x86_64. Чистая функция — тестируема.
+fn is_onnx_engine(t: &TranscriberType) -> bool {
+    matches!(
+        t,
+        TranscriberType::GigaAm
+            | TranscriberType::GigaAmRnnt
+            | TranscriberType::GigaAmV4Ctc
+            | TranscriberType::GigaAmV4Rnnt
+            | TranscriberType::Qwen3Asr
+    )
+}
+
 /// Чистая функция (детерминирована по входам, без I/O) — тестируема.
 fn resolve_startup_engine(
     configured: TranscriberType,
@@ -230,13 +243,13 @@ fn resolve_startup_engine(
     }
 
     // Случай 2: ONNX-based движок на CPU без AVX.
-    let needs_avx = matches!(transcriber, TranscriberType::GigaAm | TranscriberType::Qwen3Asr) && ort_needs_avx;
+    let needs_avx = is_onnx_engine(&transcriber) && ort_needs_avx;
     if !avx_ok && needs_avx {
         let original = transcriber.as_str().to_string();
         // Первый не-ONNX движок среди скомпилированных (Whisper, потом Vosk).
         let alt = TranscriberType::compiled_engines()
             .into_iter()
-            .find(|t| !matches!(t, TranscriberType::GigaAm | TranscriberType::Qwen3Asr));
+            .find(|t| !is_onnx_engine(t));
         if let Some(new_engine) = alt {
             transcriber = new_engine;
             let fallback = transcriber.as_str().to_string();
@@ -301,7 +314,7 @@ fn init_diagnostics() {
 /// готовый конфиг и (если был fallback) пару `(original, fallback)` для единого toast'а
 /// в UI. Полная логика и обоснования — в doc [`resolve_startup_engine`]. На не-x86_64
 /// AVX-проблем нет (другие SIMD-наборы), поэтому `avx_ok = true`.
-fn load_startup_config() -> (CoreConfig, Option<(String, String)>) {
+pub(crate) fn load_startup_config() -> (CoreConfig, Option<(String, String)>) {
     let mut config = CoreConfig::load().unwrap_or_else(|e| {
         tracing::warn!("Не удалось загрузить конфиг: {}, используем дефолтные настройки", e);
         CoreConfig::default()
@@ -351,16 +364,28 @@ fn handle_global_shortcut(
     trigger_shortcut: &Option<tauri_plugin_global_shortcut::Shortcut>,
     pause_shortcut: &Option<tauri_plugin_global_shortcut::Shortcut>,
 ) {
-    if event.state() == ShortcutState::Pressed
-        && let Some(engine_state) = app.try_state::<EngineState>()
-        && let Some(engine) = engine_state.get()
-    {
-        if pause_shortcut.as_ref() == Some(shortcut) {
+    if event.state() != ShortcutState::Pressed {
+        return;
+    }
+    let Some(engine_state) = app.try_state::<EngineState>() else {
+        return;
+    };
+    if pause_shortcut.as_ref() == Some(shortcut) {
+        // Пауза без готового движка — no-op (подсказку не показываем).
+        if let Some(engine) = engine_state.get() {
             tracing::info!(source = "tauri-shortcut", "Горячая клавиша паузы: {shortcut}");
             engine.pause();
-        } else if trigger_shortcut.as_ref() == Some(shortcut) {
+        }
+    } else if trigger_shortcut.as_ref() == Some(shortcut) {
+        if let Some(engine) = engine_state.get() {
             tracing::info!(source = "tauri-shortcut", "Горячая клавиша триггера: {shortcut}");
             engine.trigger();
+        } else {
+            tracing::info!(
+                source = "tauri-shortcut",
+                "Горячая клавиша триггера: движок не готов — показываю подсказку"
+            );
+            setup::engine_runtime::notify_engine_not_ready(app);
         }
     }
 }
@@ -474,6 +499,8 @@ fn register_ipc_commands(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<
         commands::is_recording,
         commands::is_paused,
         commands::is_model_loaded,
+        commands::get_engine_status,
+        commands::retry_engine_start,
         commands::get_loaded_models,
         commands::get_compiled_engines,
         commands::get_cpu_features,
@@ -481,6 +508,9 @@ fn register_ipc_commands(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<
         models::registry::get_models,
         models::registry::download_model,
         models::registry::delete_model,
+        models::recommendation::get_model_recommendation,
+        models::recommendation::dismiss_model_recommendation,
+        models::recommendation::apply_model_recommendation,
         commands::is_wayland,
         commands::is_gnome,
         commands::check_portal_grant_needed,
@@ -533,6 +563,49 @@ mod tests {
         // применяется — ONNX-движок работает через локальную libonnxruntime.so.
         let (engine, fallback) = resolve_startup_engine(TranscriberType::GigaAm, false, false);
         assert_eq!(engine, TranscriberType::GigaAm);
+        assert!(fallback.is_none());
+    }
+
+    #[test]
+    fn test_is_onnx_engine_covers_all_gigaam_and_qwen() {
+        for onnx in [
+            TranscriberType::GigaAm,
+            TranscriberType::GigaAmRnnt,
+            TranscriberType::GigaAmV4Ctc,
+            TranscriberType::GigaAmV4Rnnt,
+            TranscriberType::Qwen3Asr,
+        ] {
+            assert!(is_onnx_engine(&onnx), "{onnx:?} должен считаться ONNX-движком");
+        }
+        assert!(!is_onnx_engine(&TranscriberType::Vosk));
+        assert!(!is_onnx_engine(&TranscriberType::Whisper));
+    }
+
+    #[test]
+    fn test_resolve_startup_engine_keeps_v4_when_avx_ok() {
+        // Новые v4-модели при наличии AVX не переключаются.
+        for v4 in [TranscriberType::GigaAmV4Ctc, TranscriberType::GigaAmV4Rnnt] {
+            let (engine, fallback) = resolve_startup_engine(v4.clone(), true, true);
+            assert_eq!(engine, v4);
+            assert!(fallback.is_none());
+        }
+    }
+
+    #[test]
+    fn test_resolve_startup_engine_v4_respects_avx_on_non_avx_cpu() {
+        // Без AVX ONNX-движок v4 должен уйти на первый не-ONNX (если он есть в
+        // сборке); в сборке только с GigaAM замена не находится — остаётся v4.
+        let (engine, fallback) = resolve_startup_engine(TranscriberType::GigaAmV4Rnnt, false, true);
+        if let Some((original, fb)) = &fallback {
+            assert_eq!(original, "gigaam-v4-rnnt");
+            assert_eq!(fb, engine.as_str());
+            assert!(!is_onnx_engine(&engine), "fallback обязан быть не-ONNX движком");
+        } else {
+            assert_eq!(engine, TranscriberType::GigaAmV4Rnnt);
+        }
+        // system-ort сборка (ort_needs_avx=false): переключения нет.
+        let (engine, fallback) = resolve_startup_engine(TranscriberType::GigaAmV4Ctc, false, false);
+        assert_eq!(engine, TranscriberType::GigaAmV4Ctc);
         assert!(fallback.is_none());
     }
 

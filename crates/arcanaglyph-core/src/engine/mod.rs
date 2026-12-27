@@ -148,7 +148,13 @@ impl ArcanaEngine {
         // линкованный ORT). Для `gigaam-system-ort` (load-dynamic) вызов
         // Environment::current() до dlopen сессии может зависнуть — пропускаем.
         #[cfg(feature = "gigaam")]
-        if matches!(t_type, TranscriberType::GigaAm) {
+        if matches!(
+            t_type,
+            TranscriberType::GigaAm
+                | TranscriberType::GigaAmRnnt
+                | TranscriberType::GigaAmV4Ctc
+                | TranscriberType::GigaAmV4Rnnt
+        ) {
             Self::init_ort_logging();
         }
         #[cfg(feature = "qwen3asr")]
