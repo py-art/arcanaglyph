@@ -9,6 +9,8 @@ import { mountModelBadge, updateModelBadge } from '../widgets/model-badge/model-
 import { mountMainControls } from '../widgets/main-controls/main-controls';
 import { mountPortalBanner } from '../widgets/portal-banner/portal-banner';
 import { mountUpdateBanner } from '../widgets/update-banner/update-banner';
+import { mountMacosPermissions } from '../features/macos-permissions/macos-permissions';
+import { mountHotkeyHint } from '../widgets/hotkey-hint/hotkey-hint';
 import { mountAboutPage } from '../pages/about/about';
 import { initPageNavigation, subscribePage } from '../features/page-navigation/page-navigation';
 import { mountSettings } from '../features/settings/settings';
@@ -31,6 +33,8 @@ export function initApp(): { onModelReady: () => void } {
   const main = mountMainControls();
   mountUpdateBanner();
   void mountPortalBanner();
+  mountMacosPermissions();
+  void mountHotkeyHint();
   void mountAboutPage();
 
   // Page-navigation должна быть инициализирована ДО mountSettings/mountHistoryPage

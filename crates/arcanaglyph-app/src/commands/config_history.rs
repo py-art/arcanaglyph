@@ -4,6 +4,7 @@
 // autostart / tray visibility / widget position), фильтр истории, выбор языка,
 // CRUD по истории транскрипций, экспорт, retranscribe, get_audio_data.
 
+use super::hotkeys::{HotkeyBindings, HotkeyState, apply_plugin_hotkeys, parse_shortcuts_strict};
 use super::{EngineState, get_engine};
 use crate::setup::bootstrap::set_autostart;
 use crate::tray;
@@ -63,7 +64,32 @@ pub fn save_config(
 ) -> Result<(), String> {
     let _ = get_engine; // silence unused warning when engine не используется в feature-set
     let config: CoreConfig = serde_json::from_value(config).map_err(|e| format!("Ошибка парсинга конфига: {}", e))?;
-    config.save().map_err(|e| e.to_string())?;
+
+    // Горячие клавиши: валидируем строки и перерегистрируем их в
+    // tauri-plugin-global-shortcut ДО сохранения конфига (см. doc хелпера).
+    let new_bindings = parse_shortcuts_strict(&config.hotkey, &config.hotkey_pause)?;
+    let hotkey_state = app.try_state::<HotkeyState>();
+    let old_bindings = hotkey_state.as_ref().map(|s| s.snapshot()).unwrap_or_default();
+    let hotkeys_changed = apply_hotkeys_before_save(
+        &app,
+        hotkey_state.as_ref().map(|s| s.inner()),
+        old_bindings,
+        new_bindings,
+    )?;
+
+    if let Err(e) = config.save() {
+        // Сохранение конфига не удалось — откатываем уже применённые хоткеи,
+        // чтобы рантайм и БД не разъехались (при рестарте вернулись бы старые).
+        if hotkeys_changed {
+            rollback_hotkeys(
+                &app,
+                hotkey_state.as_ref().map(|s| s.inner()),
+                old_bindings,
+                new_bindings,
+            );
+        }
+        return Err(e.to_string());
+    }
 
     // Управляем автозапуском
     set_autostart(config.autostart);
@@ -71,6 +97,15 @@ pub fn save_config(
     // Управляем видимостью трея
     tray::set_tray_visible(&app, config.show_tray);
 
+    apply_widget_position(&app, &config);
+    update_engine_config(engine, config);
+    Ok(())
+}
+
+/// Репозиционирует виджет на лету и пишет позицию в gsettings GNOME-расширения.
+/// Best-effort: ошибки позиционирования не фатальны (на Wayland mutter может
+/// проигнорировать set_position), конфиг уже сохранён.
+fn apply_widget_position(app: &tauri::AppHandle, config: &CoreConfig) {
     // Репозиционируем виджет если он создан — на лету, без рестарта приложения.
     // На Wayland set_position может быть проигнорирован mutter'ом — это ожидаемо.
     if let Some(w) = app.get_webview_window("widget")
@@ -102,35 +137,80 @@ pub fn save_config(
             &config.widget_position,
         ])
         .output();
+}
 
-    if let Some(e) = engine.get() {
-        let prev_transcriber = e.active_transcriber_type();
-        let new_transcriber = config.transcriber.clone();
-        e.update_config(config);
+/// Обновляет конфиг движка и при смене активного движка запускает eager-preload
+/// новой модели в фоне.
+fn update_engine_config(engine: tauri::State<'_, EngineState>, config: CoreConfig) {
+    let Some(e) = engine.get() else {
+        return;
+    };
+    let prev_transcriber = e.active_transcriber_type();
+    let new_transcriber = config.transcriber.clone();
+    e.update_config(config);
 
-        // Eager-preload: если активный движок изменился — грузим новую модель в фоне
-        // СРАЗУ (не дожидаясь первого Ctrl+Ё). preload_model сам эмитит ModelLoading и
-        // ModelLoaded → frontend обновит top-status и блокирует mic-btn на время загрузки.
-        // Это убирает тот баг, когда top-status горел «Готов» пока на самом деле модель
-        // ещё не была в памяти и trigger() лениво её догружал на 10-20с.
-        if prev_transcriber != new_transcriber {
-            let engine_state: EngineState = engine.inner().clone();
-            tauri::async_runtime::spawn(async move {
-                if let Err(e) = tokio::task::spawn_blocking(move || {
-                    if let Some(e) = engine_state.get()
-                        && let Err(err) = e.preload_model(&new_transcriber)
-                    {
-                        tracing::warn!("Eager preload '{:?}' не удалась: {}", new_transcriber, err);
-                    }
-                })
-                .await
-                {
-                    tracing::warn!("Eager preload завершился с ошибкой: {}", e);
-                }
-            });
-        }
+    // Eager-preload: если активный движок изменился — грузим новую модель в фоне
+    // СРАЗУ (не дожидаясь первого Ctrl+Ё). preload_model сам эмитит ModelLoading и
+    // ModelLoaded → frontend обновит top-status и блокирует mic-btn на время загрузки.
+    // Это убирает тот баг, когда top-status горел «Готов» пока на самом деле модель
+    // ещё не была в памяти и trigger() лениво её догружал на 10-20с.
+    if prev_transcriber == new_transcriber {
+        return;
     }
-    Ok(())
+    let engine_state: EngineState = engine.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = tokio::task::spawn_blocking(move || {
+            if let Some(e) = engine_state.get()
+                && let Err(err) = e.preload_model(&new_transcriber)
+            {
+                tracing::warn!("Eager preload '{:?}' не удалась: {}", new_transcriber, err);
+            }
+        })
+        .await
+        {
+            tracing::warn!("Eager preload завершился с ошибкой: {}", e);
+        }
+    });
+}
+
+/// Применяет новые хоткеи перед сохранением конфига: перерегистрирует
+/// изменившиеся слоты в tauri-plugin-global-shortcut и обновляет managed-state.
+/// При невалидном/занятом сочетании возвращает понятную ошибку — конфиг в БД
+/// остаётся прежним, старые рабочие хоткеи восстановлены (не оставляем UI без
+/// управления). Возвращает `true`, если сочетания изменились и применены
+/// (нужно для отката при ошибке сохранения конфига).
+fn apply_hotkeys_before_save(
+    app: &tauri::AppHandle,
+    state: Option<&HotkeyState>,
+    old: HotkeyBindings,
+    new: HotkeyBindings,
+) -> Result<bool, String> {
+    // Без managed-state (не бывает в проде) регистрировать некуда — валидация
+    // уже выполнена вызывающим.
+    let Some(state) = state else {
+        return Ok(false);
+    };
+    // apply_plugin_hotkeys сам пропускает неизменные слоты (сравнение Shortcut).
+    apply_plugin_hotkeys(app, old, new)?;
+    if old == new {
+        return Ok(false);
+    }
+    state.replace(new);
+    Ok(true)
+}
+
+/// Откатывает хоткеи к прежним сочетаниям при ошибке сохранения конфига.
+fn rollback_hotkeys(app: &tauri::AppHandle, state: Option<&HotkeyState>, old: HotkeyBindings, new: HotkeyBindings) {
+    let Some(state) = state else {
+        return;
+    };
+    if let Err(e) = apply_plugin_hotkeys(app, new, old) {
+        tracing::error!(
+            "Не удалось откатить горячие клавиши после ошибки сохранения конфига: {}",
+            e
+        );
+    }
+    state.replace(old);
 }
 
 /// Загружает конфиг, применяет мутацию одного поля и сохраняет. Общий путь для
@@ -225,6 +305,27 @@ fn ensure_not_duplicate(db: &HistoryDB, recording_id: i64, model_name: &str) -> 
     Ok(())
 }
 
+/// Проверяет, что модель для движка `transcriber_type` установлена на диске, и
+/// возвращает понятную русскую ошибку, если модель не скачана/повреждена.
+/// Путь берётся из конфига (`config_model_path`), порог размера главного файла —
+/// из реестра моделей (`expected_min_size_bytes`). Чистая по отношению к Tauri —
+/// тестируется с временными путями.
+fn ensure_model_installed(config: &CoreConfig, transcriber_type: &str) -> Result<(), String> {
+    let Some(model_path) = crate::models::installed::config_model_path(config, transcriber_type) else {
+        return Err(format!("Неизвестный тип транскрайбера: '{}'", transcriber_type));
+    };
+    let filename = model_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let min_size = arcanaglyph_core::transcription_models::find_by_type_and_filename(transcriber_type, filename)
+        .and_then(|m| m.expected_min_size_bytes);
+    if !crate::models::installed::is_model_installed(model_path, transcriber_type, min_size) {
+        return Err(format!(
+            "Модель для движка '{}' не установлена — скачайте её в Настройках → Модели",
+            transcriber_type
+        ));
+    }
+    Ok(())
+}
+
 /// Tauri-команда: повторно транскрибировать запись другой моделью.
 ///
 /// `allow`'ы нужны для сборок с уменьшенным набором features (например `--no-default-features`),
@@ -249,13 +350,16 @@ pub async fn retranscribe(
         ));
     }
 
-    // Загружаем PCM-семплы записи (find + read + decode вынесены в helper).
-    let samples = load_recording_samples(&db, recording_id).await?;
-    let config = arcanaglyph_core::CoreConfig::load().map_err(|e| e.to_string())?;
-
-    // Имя модели — через единый резолвер в core (без дубля match по типам).
+    // Тип движка и наличие модели проверяем до чтения аудиофайла.
     let t_type =
         TranscriberType::from_id(&transcriber_type).ok_or_else(|| "Неизвестный тип транскрайбера".to_string())?;
+    let config = arcanaglyph_core::CoreConfig::load().map_err(|e| e.to_string())?;
+    ensure_model_installed(&config, &transcriber_type)?;
+
+    // Загружаем PCM-семплы записи (find + read + decode вынесены в helper).
+    let samples = load_recording_samples(&db, recording_id).await?;
+
+    // Имя модели — через единый резолвер в core (без дубля match по типам).
     let model_name = config.model_name_for(&t_type);
 
     // Проверяем, нет ли уже транскрибации этой моделью.
@@ -474,6 +578,61 @@ mod tests {
         let app = mock_app_with_db(db);
         let err = retranscribe(1, uncompiled.to_string(), app.state()).await.unwrap_err();
         assert!(err.contains("недоступен в этой сборке"), "err: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `ensure_model_installed`: неизвестный тип — ошибка; отсутствующая модель —
+    /// понятное сообщение для UI («скачайте её в Настройках → Модели»).
+    #[test]
+    fn ensure_model_installed_gives_clear_error_for_missing_model() {
+        let dir = std::env::temp_dir().join(format!("arcanaglyph_retranscribe_model_missing_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Неизвестный тип движка.
+        let config = CoreConfig::default();
+        let err = ensure_model_installed(&config, "totally-unknown").unwrap_err();
+        assert!(err.contains("Неизвестный тип"), "err: {err}");
+
+        // Известный тип, но модели по пути конфига нет.
+        let config = CoreConfig {
+            gigaam_model_path: dir.join("missing"),
+            ..Default::default()
+        };
+        let err = ensure_model_installed(&config, "gigaam").unwrap_err();
+        assert!(err.contains("Модель для движка 'gigaam' не установлена"), "err: {err}");
+        assert!(err.contains("Настройках → Модели"), "err: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `ensure_model_installed` пропускает установленную модель: для
+    /// скомпилированного gigaam создаём sparse-файл порога размера + vocab.
+    #[test]
+    fn ensure_model_installed_accepts_installed_model() {
+        if !TranscriberType::GigaAm.is_compiled_in() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("arcanaglyph_retranscribe_model_ok_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let Some(min_size) = arcanaglyph_core::transcription_models::find_by_type_and_filename("gigaam", "")
+            .and_then(|m| m.expected_min_size_bytes)
+        else {
+            return;
+        };
+        // Sparse-файл нужного размера — не занимает места на диске.
+        let main_file = std::fs::File::create(dir.join("v3_e2e_ctc.int8.onnx")).unwrap();
+        main_file.set_len(min_size).unwrap();
+        std::fs::write(dir.join("v3_e2e_ctc_vocab.txt"), b"v").unwrap();
+
+        let config = CoreConfig {
+            gigaam_model_path: dir.clone(),
+            ..Default::default()
+        };
+        ensure_model_installed(&config, "gigaam").expect("установленная модель должна приниматься");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { getHotkeyValue, setHotkeyValue, initHotkeyComposer } from './hotkey-config';
+import { formatHotkeyDisplay, getHotkeyValue, setHotkeyValue, initHotkeyComposer } from './hotkey-config';
 
 // Хелперы держим ВНУТРИ внешнего describe (не top-level function declaration) —
 // иначе индексатор графа привязывает тест-файл к этому символу вместо синтеза
@@ -20,6 +20,19 @@ describe('hotkey-config', () => {
     document.body.appendChild(el);
     return el;
   }
+
+  describe('formatHotkeyDisplay', () => {
+    it('на macOS заменяет модификаторы на символы и убирает плюсы', () => {
+      expect(formatHotkeyDisplay('Control+`', true)).toBe('⌃`');
+      expect(formatHotkeyDisplay('Alt+Space', true)).toBe('⌥Space');
+      expect(formatHotkeyDisplay('Super+Shift+G', true)).toBe('⌘⇧G');
+    });
+
+    it('на остальных ОС оставляет строку как есть', () => {
+      expect(formatHotkeyDisplay('Control+`', false)).toBe('Control+`');
+      expect(formatHotkeyDisplay('', true)).toBe('');
+    });
+  });
 
   describe('setHotkeyValue / getHotkeyValue', () => {
     beforeEach(() => buildComposer('hk-trigger'));

@@ -5,7 +5,9 @@
 // На Linux: ветвление по сессии.
 //   Wayland — wl-copy + XDG RemoteDesktop portal (Shift+Insert).
 //   X11    — arboard (clipboard) + enigo (Shift+Insert).
-// На Windows/macOS: enigo.text() напрямую (быстрый нативный backend).
+// На Windows: буфер обмена + Ctrl+V (SendInput-Unicode теряет символы в Edit-контролах).
+// На macOS: буфер обмена + ⌘V (единое поведение со всеми ОС; посимвольный enigo.text()
+// убран как основной способ — он медленный и ненадёжен в части приложений).
 //
 // Почему на X11 не enigo.text(): enigo на X11 для каждого не-ASCII символа
 // делает XKB keysym remap (XChangeKeyboardMapping → XkbMapNotify по всем клиентам).
@@ -52,7 +54,13 @@ pub async fn type_text(text: &str) -> Result<(), ArcanaError> {
 
     #[cfg(target_os = "macos")]
     {
-        type_text_enigo(text)
+        // Вставка на macOS тоже блокирующая (буфер обмена + CGEvent) — уводим её
+        // в пул блокирующих потоков, чтобы не держать async-исполнитель.
+        // `text: &str` не 'static, поэтому в замыкание передаём владеющую копию.
+        let text_owned = text.to_string();
+        tokio::task::spawn_blocking(move || type_text_macos(&text_owned))
+            .await
+            .map_err(|e| ArcanaError::InputSimulation(format!("spawn_blocking (macos paste): {}", e)))?
     }
 }
 
@@ -98,19 +106,43 @@ fn type_text_windows(text: &str) -> Result<(), ArcanaError> {
     Ok(())
 }
 
-/// Вставка через enigo.text() — посимвольная симуляция нажатий. Используется
-/// на macOS, где нативный backend надёжен.
+/// macOS: буфер обмена + ⌘V. Единое поведение со всеми ОС (как Windows):
+/// посимвольный `enigo.text()` на macOS убран как основной способ — ⌘V из
+/// буфера работает одинаково во всех приложениях. Буфер на macOS (NSPasteboard)
+/// хранит копию данных, поэтому Clipboard arboard можно дропнуть сразу.
 #[cfg(target_os = "macos")]
-fn type_text_enigo(text: &str) -> Result<(), ArcanaError> {
-    use enigo::{Enigo, Keyboard, Settings};
+fn type_text_macos(text: &str) -> Result<(), ArcanaError> {
+    use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+
+    {
+        let mut cb = arboard::Clipboard::new()
+            .map_err(|e| ArcanaError::InputSimulation(format!("Не удалось открыть буфер обмена: {}", e)))?;
+        cb.set_text(text.to_string())
+            .map_err(|e| ArcanaError::InputSimulation(format!("Не удалось скопировать в буфер: {}", e)))?;
+    }
+
+    // Небольшая пауза, чтобы буфер успел обновиться до ⌘V.
+    const CLIPBOARD_SETTLE_MS: u64 = 30;
+    std::thread::sleep(std::time::Duration::from_millis(CLIPBOARD_SETTLE_MS));
 
     let mut enigo = Enigo::new(&Settings::default()).map_err(enigo_init_error)?;
-
+    // Command (⌘) на macOS: enigo мапит Key::Meta → KeyCode::COMMAND и выставляет
+    // CGEventFlagCommand на последующих событиях клавиш.
     enigo
-        .text(text)
-        .map_err(|e| ArcanaError::InputSimulation(format!("Не удалось вставить текст: {}", e)))?;
+        .key(Key::Meta, Direction::Press)
+        .map_err(|e| ArcanaError::InputSimulation(format!("Ошибка нажатия Command: {}", e)))?;
+    // kVK_ANSI_V = 0x09 — физический keycode клавиши V (раскладко-независимо);
+    // Key::Unicode('v') ищет клавишу через текущую раскладку и промахивается
+    // на не-латинской/нестандартной раскладке. Key::Other на macOS — это CGKeyCode.
+    const KVK_ANSI_V: u32 = 0x09;
+    enigo
+        .key(Key::Other(KVK_ANSI_V), Direction::Click)
+        .map_err(|e| ArcanaError::InputSimulation(format!("Ошибка V: {}", e)))?;
+    enigo
+        .key(Key::Meta, Direction::Release)
+        .map_err(|e| ArcanaError::InputSimulation(format!("Ошибка отпускания Command: {}", e)))?;
 
-    tracing::info!("Текст вставлен в активное окно ({} символов)", text.len());
+    tracing::info!("Текст вставлен через буфер обмена + ⌘V ({} символов)", text.len());
     Ok(())
 }
 

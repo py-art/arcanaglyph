@@ -5,6 +5,8 @@
 // — кнопки, не keydown. Используется для двух полей: hk-trigger
 // (запись/стоп) и hk-pause (пауза).
 
+import { isMacPlatform } from '../../shared/lib/platform';
+
 // Селектор и классы композера, повторяющиеся в обработчиках.
 const SEL_KEY_INPUT = '.hotkey-key-input';
 const CLASS_ACTIVE = 'active';
@@ -13,6 +15,22 @@ const CLASS_RECORDING = 'recording';
 // DOM-события.
 const EVENT_CLICK = 'click';
 const EVENT_KEYDOWN = 'keydown';
+
+// Mac-обозначения модификаторов для отображения в превью и на кнопках.
+const MAC_MOD_LABELS: Record<string, string> = {
+  Super: '⌘', Control: '⌃', Alt: '⌥', Shift: '⇧',
+};
+
+/** Форматирует строку хоткея для показа: на macOS заменяет имена модификаторов
+ *  на символы ⌘⌃⌥⇧ и убирает `+`; на остальных ОС возвращает строку как есть. */
+export function formatHotkeyDisplay(value: string, mac: boolean): string {
+  if (!value) return '';
+  if (!mac) return value;
+  return value
+    .split('+')
+    .map(part => MAC_MOD_LABELS[part] ?? part)
+    .join('');
+}
 
 // Маппинг JS event.code → Tauri-формат
 function mapKeyCode(event: KeyboardEvent): string {
@@ -48,7 +66,7 @@ function updateHotkeyPreview(composer: HTMLElement): void {
   const preview = composer.querySelector<HTMLElement>('.hotkey-preview');
   if (!preview) return;
   preview.dataset.value = combo;
-  preview.textContent = combo || '';
+  preview.textContent = formatHotkeyDisplay(combo, isMacPlatform());
 }
 
 /** Собирает комбинацию из композера по id: активные модификаторы + клавиша в формате Tauri (`Super+Shift+G`). Пустая строка, если элемента нет или клавиша не выбрана. */
@@ -95,6 +113,19 @@ export function setHotkeyValue(id: string, value: string): void {
 export function initHotkeyComposer(composerId: string, onChange?: () => void): void {
   const composer = document.getElementById(composerId);
   if (!composer) return;
+
+  // На macOS показываем привычные символы модификаторов ⌘⌃⌥⇧ (data-mod остаётся
+  // строковым форматом Tauri, его читает composeHotkey).
+  const mac = isMacPlatform();
+  if (mac) {
+    composer.querySelectorAll<HTMLElement>('.hotkey-mod').forEach(btn => {
+      const symbol = MAC_MOD_LABELS[btn.dataset.mod || ''];
+      if (!symbol || btn.dataset.macLabelSet === '1') return;
+      btn.title = btn.textContent || '';
+      btn.textContent = symbol;
+      btn.dataset.macLabelSet = '1';
+    });
+  }
 
   // Toggle модификаторов
   composer.querySelectorAll<HTMLElement>('.hotkey-mod').forEach(btn => {

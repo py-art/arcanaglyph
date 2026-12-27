@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "ArcanaGlyph",
-  "version": "1.11.1",
+  "version": "1.12.0",
   "identifier": "com.arcanaglyph.dev",
   "build": {
     "beforeDevCommand": "",
@@ -34,7 +34,7 @@
       }
     },
     "shortDescription": "Голосовой ввод текста",
-    "longDescription": "ArcanaGlyph — десктопное приложение для голосового ввода текста. Поддерживает Vosk, Whisper, GigaAM v3, Qwen3-ASR. Работает на Wayland и X11.",
+    "longDescription": "ArcanaGlyph — десктопное приложение для голосового ввода текста. Поддерживает GigaAM v4, GigaAM v3, Whisper, Vosk и Qwen3-ASR. Работает на Linux (Wayland и X11), Windows и macOS (Apple Silicon).",
     "category": "Utility"
   },
   "app": {
